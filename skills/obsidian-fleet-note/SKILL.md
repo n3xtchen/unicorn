@@ -141,7 +141,7 @@ When quoting a user prompt or a visible assistant reply, use one citation block 
 > 引用的 prompt 原文。
 ```
 
-Session files are JSONL files under `~/.pi/agent/sessions/--<cwd>--/`. Determine the citation location from the persisted file rather than from the displayed message count:
+Session files are JSONL files under `~/.pi/agent/sessions/--<cwd>--/` (for `pi`) or `~/.gemini/antigravity-cli/brain/<conversation-id>/.system_generated/logs/transcript.jsonl` (for `agy`). Determine the citation location from the persisted file rather than from the displayed message count:
 
 1. Identify and verify the exact current session file. Do not assume that the newest file is correct without matching the quoted text and session header `cwd`.
 2. Parse the JSONL file one physical line at a time, using 1-based line numbers.
