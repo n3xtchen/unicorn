@@ -1,6 +1,6 @@
 ---
 name: hc-subagent
-description: Spawn independent sub-agents (agy, pi, claude, codex) via herdr-core (hc) in single-shot review/fix mode or 3-role orchestrate mode (coord driving dev and review iterations), with per-role CLI/model overrides, Herdr desktop visibility, structured /tmp handoffs, and strict worktree/git boundaries. Use when the user asks to delegate a code review, bug fix, second-opinion review, parallel workers, or a coordinated dev-review workflow via hc or Herdr.
+description: Spawn independent sub-agents (agy, pi, claude, codex) via herdr-core (hc) in single-shot review/fix mode or 3-role orchestrate mode (coord driving dev and review iterations), with per-role CLI/model overrides, Herdr desktop visibility, structured handoffs (.hc-runs/ with /tmp/hc-runs/ fallback), and strict worktree/git boundaries. Use when the user asks to delegate a code review, bug fix, second-opinion review, parallel workers, or a coordinated dev-review workflow via hc or Herdr.
 ---
 
 # hc-subagent
@@ -65,20 +65,25 @@ L1 在 `max_rounds` 上限内自主迭代，仅在以下 4 类情况暂停并向
 
 ### 共享运行目录与产物
 
-所有中间与交付文档统一写入 `/tmp/hc-<task-id>/`（零仓库污染，跨 worktree 共享）：
+所有中间与交付文档统一写入受控运行目录 `<run_dir>`，按优先级自动解析：
+
+1. **显式覆写**：`--run-dir <path>`（或环境变量 `HC_SUBAGENT_RUN_DIR` / `HC_SUBAGENT_RUNS_ROOT`）。
+2. **项目内共享目录（默认，Git 仓库内）**：`<主仓根目录>/.hc-runs/<task-id>/`（通过 `git rev-parse --git-common-dir` 解析主仓根，**跨所有 worktree 天然共享**，且将 `.hc-runs/` 写入本机全局 `~/.gitignore_global` 避免污染团队 `.gitignore`）。
+3. **统一临时目录（非 Git 目录回退）**：`/tmp/hc-runs/<task-id>/`（统一收口在 `/tmp/hc-runs/` 下，避免散落 `/tmp` 根目录）。
 
 | 文件 | 写入方 | 核心内容 |
 | --- | --- | --- |
-| `task.md` | L0 | 冻结后的任务目标、允许修改范围与排除项、验收命令、最大轮次、约束边界 |
+| `meta.json` | 脚本 `init` | 任务元信息（`task_id`、`scope`、`project`、`repo_root`、`workdir`、`created_at`），供 `list` / `prune` 识别归属与生命周期 |
+| `task.md` | L0 | 冻结后的任务目标、允许修改范围与排除项、验收命令、最大轮次、约束边界与实际 `runtime_dir` |
 | `dev-r<N>.md` | `dev` | 第 N 轮改动文件清单、核心变更说明、实际验证命令与输出 |
-| `review-r<N>.md` | `review`（只读拦截时由 `coord` 代写） | 第 N 轮按 `P0`/`P1`/`P2` 分级的发现、上轮问题复核结论、是否放行；只读模式无法写 `/tmp` 时由 `review` 在终端输出完整报告，`coord` 通过 `hc read` 采集代写 |
+| `review-r<N>.md` | `review`（只读拦截时由 `coord` 代写） | 第 N 轮按 `P0`/`P1`/`P2` 分级的发现、上轮问题复核结论、是否放行；只读模式无法写 `<run_dir>` 时由 `review` 在终端输出完整报告，`coord` 通过 `hc read` 采集代写 |
 | `final.md` | `coord` | 汇总报告：各轮状态、最终改动清单、验证证据、遗留项与人工决策建议 |
 
 ### 反向汇报与等待规则
 
-- **反向汇报**：子终端完成或阻塞时执行 `hc send <parent_id> "<状态与一句话摘要>; details in <文件路径>"`；只读 `review` 若因护栏拦截无法写 `/tmp`，不得强行绕过，改为在终端输出完整 Markdown 报告并汇报 `output in terminal (read-only blocked /tmp write)`。
+- **反向汇报**：子终端完成或阻塞时执行 `hc send <parent_id> "<状态与一句话摘要>; details in <文件路径>"`；只读 `review` 若因护栏拦截无法写 `<run_dir>`，不得强行绕过，改为在终端输出完整 Markdown 报告并汇报 `output in terminal (read-only blocked write)`。
 - **单次等待规则**：L0/L1 每次工具调用**只执行一次** `hc wait --children any` 或 `hc wait --children all`（禁止 `sleep`、轮询循环或单次调用内多次 wait），以便 `reason: message` 及时送达当前上下文。
-- **`hc read` 定位**：仅用于异常诊断、超时检查、`first_message.sent` 恢复，以及只读 `review` 无法写入 `/tmp` 时由 `coord`（或 L0）通过 `hc read <review_addr> --lines 300` 采集终端输出并代为落盘，不作为常规写权限子终端的主交接通道。
+- **`hc read` 定位**：仅用于异常诊断、超时检查、`first_message.sent` 恢复，以及只读 `review` 无法写入 `<run_dir>` 时由 `coord`（或 L0）通过 `hc read <review_addr> --lines 300` 采集终端输出并代为落盘，不作为常规写权限子终端的主交接通道。
 
 ## 6. 终端复用、Herdr 可见性与收尾
 
@@ -88,14 +93,14 @@ L1 在 `max_rounds` 上限内自主迭代，仅在以下 4 类情况暂停并向
     - `hc.task=<task-id>`
     - `hc.role=coord|dev|review|fix`
     - `hc.parent=<parent_id>`
-- **保留优先**：达标汇报 L0 后默认保留活终端，方便人类随时 `hc attach` 接管或追问；仅在 L0/用户确认收尾后，执行 `cleanup` 统一 `hc kill && hc rm` 并清理 `/tmp/hc-<task-id>/`。
+- **保留优先**：达标汇报 L0 后默认保留活终端，方便人类随时 `hc attach` 接管或追问；仅在 L0/用户确认收尾后，执行 `cleanup` 统一 `hc kill && hc rm` 并清理 `<run_dir>`；日常可通过 `list` 与 `prune --dry-run` 巡检并回收项目内 `.hc-runs/` 及 `/tmp/hc-runs/` 中的孤儿目录。
 
 ## 7. Launcher 脚本速查
 
 使用 [scripts/hc-subagent.py](scripts/hc-subagent.py)（零外部依赖，Python 3 标准库）：
 
 ```bash
-# 1. 初始化任务运行目录与 task.md 骨架
+# 1. 初始化任务运行目录（Git 仓内默认 <repo>/.hc-runs/<task-id>/，非 Git 回退 /tmp/hc-runs/<task-id>/）
 python3 skills/hc-subagent/scripts/hc-subagent.py init \
     --task auth-fix \
     --goal "修复 token 刷新竞态并补齐单测" \
@@ -108,7 +113,7 @@ python3 skills/hc-subagent/scripts/hc-subagent.py spawn \
     --role coord \
     --task auth-fix \
     --cwd "$PWD" \
-    --prompt-file /tmp/hc-auth-fix/coord-prompt.md \
+    --prompt-file .hc-runs/auth-fix/coord-prompt.md \
     --dry-run
 
 # 3. 异构模型拉起只读评审（例：claude 或 pi）
@@ -117,32 +122,37 @@ python3 skills/hc-subagent/scripts/hc-subagent.py spawn \
     --task auth-fix \
     --cwd "$PWD" \
     --cli pi --model anthropic/claude-sonnet-4 --thinking medium \
-    --prompt-file /tmp/hc-auth-fix/review-prompt-r1.md
+    --prompt-file .hc-runs/auth-fix/review-prompt-r1.md
 
 # 4. 按 hc.task 查看本任务全部终端与运行目录产物
 python3 skills/hc-subagent/scripts/hc-subagent.py status --task auth-fix
 
-# 5. 用户确认收尾后预览并清理任务终端与临时目录
+# 5. 用户确认收尾后预览并清理任务终端与运行目录
 python3 skills/hc-subagent/scripts/hc-subagent.py cleanup --task auth-fix --clean-dir --dry-run
 python3 skills/hc-subagent/scripts/hc-subagent.py cleanup --task auth-fix --clean-dir
+
+# 6. 巡检与安全回收项目内 .hc-runs/ 与 /tmp/hc-runs/ 中的孤儿目录
+python3 skills/hc-subagent/scripts/hc-subagent.py list
+python3 skills/hc-subagent/scripts/hc-subagent.py prune --older-than 7 --dry-run
+python3 skills/hc-subagent/scripts/hc-subagent.py prune --older-than 7
 ```
 
 ## 8. 执行流程
 
 ### 单兵模式（`review` / `fix`）
 
-1. 明确范围与验收命令，按 [references/role-prompts.md](references/role-prompts.md) 第 1 节写入 `/tmp/hc-subagent-<name>.md`（或先 `init --task <task-id>`）。
+1. 明确范围与验收命令，执行 `init --task <task-id>` 初始化 `<run_dir>`（或直接写入 `.hc-runs/<name>/prompt.md` / `/tmp/hc-runs/<name>/prompt.md`），按 [references/role-prompts.md](references/role-prompts.md) 第 1 节填写指令。
 2. 调用 `hc-subagent.py spawn --role review|fix ...` 拉起子终端，确认 `first_message.sent` 不为 `false`。
 3. 在下一次工具调用中运行一次 `hc wait <addr> --timeout 180`（或 `hc wait --children any`）。
 4. 收到汇报后读取报告文件（若只读 `review` 因护栏拦截改在终端输出，则用 `hc read <addr> --lines 300` 采集）；若为 `fix`，额外核查 `git status --short`、`git diff` 与真实测试结果。
-5. 向用户交付结论；用户确认收尾后再清理终端与临时文件。
+5. 向用户交付结论；用户确认收尾后再清理终端与运行目录。
 
 ### 三角色串联模式（`orchestrate`）
 
-1. **L0 冻结与建档**：确认工作区路径（如需新建 worktree 先请示用户），执行 `hc-subagent.py init --task <task-id> ...` 并补全 `/tmp/hc-<task-id>/task.md`。
-2. **L0 启动 L1**：按 [references/role-prompts.md](references/role-prompts.md) 第 2.1 节写入 `/tmp/hc-<task-id>/coord-prompt.md`，运行 `hc-subagent.py spawn --role coord --task <task-id> ...`。
-3. **L1 自主串联 L2**：L1 读取 `task.md`，严格串行驱动 `dev`（写入 `dev-r<N>.md` 并跑通验收命令）→ 停稳后唤醒 `review`（写入 `review-r<N>.md` 分级评审；若只读拦截无法写 `/tmp`，则终端输出并由 `coord` 通过 `hc read` 采集代写）→ 未清零 `P0`/`P1` 则复用终端返修与复审（默认最多 3 轮）。
-4. **L1 升级或交付 L0**：满足达标、超轮次、阻塞/报错或触及边界时，L1 写入 `/tmp/hc-<task-id>/final.md` 并 `hc send <L0_ID>` 汇报，保留 L2 活终端。
+1. **L0 冻结与建档**：确认工作区路径（如需新建 worktree 先请示用户），执行 `hc-subagent.py init --task <task-id> ...` 获取 `<run_dir>`（默认 `<主仓根目录>/.hc-runs/<task-id>`，非 Git 回退 `/tmp/hc-runs/<task-id>`），并补全 `<run_dir>/task.md`。
+2. **L0 启动 L1**：按 [references/role-prompts.md](references/role-prompts.md) 第 2.1 节写入 `<run_dir>/coord-prompt.md`，运行 `hc-subagent.py spawn --role coord --task <task-id> ...`。
+3. **L1 自主串联 L2**：L1 读取 `<run_dir>/task.md`，严格串行驱动 `dev`（写入 `dev-r<N>.md` 并跑通验收命令）→ 停稳后唤醒 `review`（写入 `review-r<N>.md` 分级评审；若只读拦截无法写 `<run_dir>`，则终端输出并由 `coord` 通过 `hc read` 采集代写）→ 未清零 `P0`/`P1` 则复用终端返修与复审（默认最多 3 轮）。
+4. **L1 升级或交付 L0**：满足达标、超轮次、阻塞/报错或触及边界时，L1 写入 `<run_dir>/final.md` 并 `hc send <L0_ID>` 汇报，保留 L2 活终端。
 5. **L0 复核与收尾**：L0 阅读 `final.md` 并抽检仓库 `git diff` 与验证证据；向用户汇报，经确认后依次处理 Git 提交/合并及 `hc-subagent.py cleanup --task <task-id> --clean-dir`。
 
 ## 9. Gotchas

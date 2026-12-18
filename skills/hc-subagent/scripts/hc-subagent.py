@@ -2,12 +2,15 @@
 """Lightweight zero-dependency launcher for hc-subagent workflows.
 
 Supports:
-  - init:    Initialize /tmp/hc-<task-id>/ and generate task.md skeleton
+  - init:    Initialize <repo>/.hc-runs/<task-id>/ (fallback /tmp/hc-runs/<task-id>/)
+             with task.md skeleton and meta.json
   - spawn:   Detect herdr.space, match hc templates or build safe CLI args,
              attach standard hc.* / herdr.space labels, launch via hc run --bg,
              and verify first_message.sent
   - status:  List terminals filtered by hc.task=<task-id> and runtime artifacts
   - cleanup: Safely kill/rm task terminals (and optionally clean runtime dir)
+  - list:    List managed run directories across project (.hc-runs/) and /tmp/hc-runs/
+  - prune:   Safely remove orphan run directories with no live hc terminals
 """
 
 from __future__ import annotations
@@ -49,6 +52,11 @@ PI_THINKINGS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 CLAUDE_MODES = ("acceptEdits", "auto", "bypassPermissions", "manual", "dontAsk", "plan")
 
+PROJECT_RUNS_DIRNAME = ".hc-runs"
+TMP_RUNS_ROOT = Path("/tmp") / "hc-runs"
+META_FILENAME = "meta.json"
+LIST_SCOPES = ("all", "project", "tmp")
+
 
 class LauncherError(Exception):
     """Raised on validation or command execution errors."""
@@ -72,9 +80,148 @@ def validate_task_id(task_id: str) -> str:
     return task_id
 
 
-def task_dir_for(task_id: str) -> Path:
+def detect_git_main_root(workdir: Path) -> Optional[Path]:
+    """Return the main Git repository root (shared across all worktrees), or None."""
+    if not workdir.exists():
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(workdir), "rev-parse", "--git-common-dir"],
+            capture_output=True,
+            text=True,
+        )
+    except OSError:
+        return None
+    if proc.returncode != 0:
+        return None
+
+    raw = proc.stdout.strip()
+    if not raw:
+        return None
+    common = Path(raw)
+    if not common.is_absolute():
+        common = (workdir / common).resolve()
+    else:
+        common = common.resolve()
+
+    if common.name == ".git" and common.parent.is_dir():
+        return common.parent
+
+    # Fallback for non-standard git dir layouts (excluding bare repos)
+    try:
+        top = subprocess.run(
+            ["git", "-C", str(workdir), "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+        )
+    except OSError:
+        return None
+    if top.returncode == 0 and top.stdout.strip():
+        return Path(top.stdout.strip()).resolve()
+    return None
+
+
+def resolve_task_dir(
+    task_id: str,
+    workdir: Optional[str] = None,
+    explicit_run_dir: Optional[str] = None,
+) -> Tuple[Path, str, Optional[Path]]:
+    """Resolve the runtime directory for a task.
+
+    Priority:
+      1. --run-dir or $HC_SUBAGENT_RUN_DIR (exact directory)
+      2. $HC_SUBAGENT_RUNS_ROOT/<task-id>
+      3. <git-main-repo-root>/.hc-runs/<task-id> (shared across worktrees)
+      4. /tmp/hc-runs/<task-id> (non-Git fallback)
+
+    Returns (run_dir, scope, repo_root).
+    """
     validate_task_id(task_id)
-    return Path("/tmp") / f"hc-{task_id}"
+    wd = Path(workdir or ".").expanduser().resolve()
+    repo_root = detect_git_main_root(wd)
+
+    run_dir_override = explicit_run_dir or os.environ.get("HC_SUBAGENT_RUN_DIR")
+    if run_dir_override:
+        return Path(run_dir_override).expanduser().resolve(), "custom", repo_root
+
+    runs_root_override = os.environ.get("HC_SUBAGENT_RUNS_ROOT")
+    if runs_root_override:
+        return Path(runs_root_override).expanduser().resolve() / task_id, "custom", repo_root
+
+    if repo_root is not None:
+        return repo_root / PROJECT_RUNS_DIRNAME / task_id, "project", repo_root
+    return TMP_RUNS_ROOT / task_id, "tmp", None
+
+
+def resolve_existing_task_dir(
+    task_id: str,
+    workdir: Optional[str] = None,
+    explicit_run_dir: Optional[str] = None,
+) -> Tuple[Path, str, Optional[Path]]:
+    """Resolve an existing task runtime dir, falling back to /tmp/hc-runs and legacy /tmp/hc-*."""
+    run_dir, scope, repo_root = resolve_task_dir(task_id, workdir=workdir, explicit_run_dir=explicit_run_dir)
+    if explicit_run_dir or os.environ.get("HC_SUBAGENT_RUN_DIR") or os.environ.get("HC_SUBAGENT_RUNS_ROOT"):
+        return run_dir, scope, repo_root
+    if run_dir.is_dir():
+        return run_dir, scope, repo_root
+
+    tmp_cand = TMP_RUNS_ROOT / task_id
+    if tmp_cand != run_dir and tmp_cand.is_dir():
+        return tmp_cand, "tmp", repo_root
+
+    legacy_cand = Path("/tmp") / f"hc-{task_id}"
+    if legacy_cand.is_dir():
+        return legacy_cand, "tmp-legacy", repo_root
+
+    return run_dir, scope, repo_root
+
+
+def assert_safe_rmtree_target(target: Path) -> None:
+    """Prevent accidental deletion of root, home, /tmp, or container directories."""
+    resolved = target.resolve()
+    forbidden = {
+        Path("/").resolve(),
+        Path.home().resolve(),
+        Path("/tmp").resolve(),
+        TMP_RUNS_ROOT.resolve(),
+    }
+    if resolved in forbidden or resolved.name == PROJECT_RUNS_DIRNAME:
+        raise LauncherError(f"Refusing to remove protected directory: {resolved}", exit_code=2)
+
+
+def read_task_meta(run_dir: Path) -> Dict[str, Any]:
+    meta_path = run_dir / META_FILENAME
+    if not meta_path.is_file():
+        return {}
+    try:
+        data = json.loads(meta_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def parse_iso_timestamp(raw: Optional[str]) -> Optional[datetime]:
+    if not raw or not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def format_age(age_days: float) -> str:
+    if age_days < 0:
+        age_days = 0.0
+    if age_days < 1.0 / 24.0:
+        mins = max(1, int(age_days * 24 * 60))
+        return f"{mins}m"
+    if age_days < 1.0:
+        return f"{age_days * 24:.1f}h"
+    return f"{age_days:.1f}d"
 
 
 def default_terminal_name(role: str, task_id: str) -> str:
@@ -381,13 +528,13 @@ def build_task_md(
     scopes: List[str],
     verifies: List[str],
     workdir: str,
+    run_dir: str,
     max_rounds: int,
     parent_id: str,
+    created_at: str,
 ) -> str:
-    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     scope_lines = "\n".join(f"- {s}" for s in scopes) if scopes else "- <填写允许修改的文件/目录范围及明确排除项>"
     verify_lines = "\n".join(f"- `{v}`" for v in verifies) if verifies else "- `<填写必须实际跑通的验证命令>`"
-    run_dir = f"/tmp/hc-{task_id}"
     return (
         f"# Task: {task_id}\n\n"
         f"- task_id: `{task_id}`\n"
@@ -395,7 +542,7 @@ def build_task_md(
         f"- workdir: `{workdir}`\n"
         f"- runtime_dir: `{run_dir}`\n"
         f"- max_rounds: `{max_rounds}`\n"
-        f"- created_at: `{now}`\n\n"
+        f"- created_at: `{created_at}`\n\n"
         f"## 1. 任务目标\n\n"
         f"{goal}\n\n"
         f"## 2. 允许修改范围与排除项\n\n"
@@ -414,8 +561,14 @@ def build_task_md(
 def cmd_init(args: argparse.Namespace) -> int:
     if args.max_rounds < 1:
         raise LauncherError("--max-rounds must be >= 1", exit_code=2)
-    run_dir = task_dir_for(args.task)
+    workdir = str(Path(args.workdir).expanduser().resolve())
+    run_dir, scope, repo_root = resolve_task_dir(
+        args.task,
+        workdir=workdir,
+        explicit_run_dir=args.run_dir,
+    )
     task_file = run_dir / "task.md"
+    meta_file = run_dir / META_FILENAME
     if task_file.exists() and not args.force:
         raise LauncherError(
             f"{task_file} already exists (pass --force to overwrite)",
@@ -423,32 +576,45 @@ def cmd_init(args: argparse.Namespace) -> int:
         )
 
     run_dir.mkdir(parents=True, exist_ok=True)
-    workdir = str(Path(args.workdir).expanduser().resolve())
     parent_id = args.parent or os.environ.get("HC_TERMINAL_ID") or "<L0_TERMINAL_ID>"
     goal = args.goal or "<填写冻结后的任务目标与完成标准>"
+    created_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     content = build_task_md(
         task_id=args.task,
         goal=goal,
         scopes=args.scope or [],
         verifies=args.verify or [],
         workdir=workdir,
+        run_dir=str(run_dir),
         max_rounds=args.max_rounds,
         parent_id=parent_id,
+        created_at=created_at,
     )
     task_file.write_text(content, encoding="utf-8")
 
-    payload = {
+    project_name = repo_root.name if repo_root else Path(workdir).name
+    meta_payload = {
         "task_id": args.task,
         "runtime_dir": str(run_dir),
-        "task_file": str(task_file),
+        "scope": scope,
+        "project": project_name,
+        "repo_root": str(repo_root) if repo_root else None,
         "workdir": workdir,
-        "max_rounds": args.max_rounds,
         "parent_id": parent_id,
+        "max_rounds": args.max_rounds,
+        "created_at": created_at,
+    }
+    meta_file.write_text(json.dumps(meta_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    payload = {
+        **meta_payload,
+        "task_file": str(task_file),
+        "meta_file": str(meta_file),
     }
     if args.json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
-        print(f"Initialized task '{args.task}': {task_file}")
+        print(f"Initialized task '{args.task}' ({scope}): {task_file}")
     return 0
 
 
@@ -633,24 +799,30 @@ def list_task_terminals(task_id: str, include_finished: bool) -> List[Dict[str, 
     return enriched
 
 
-def list_task_artifacts(task_id: str) -> List[str]:
-    run_dir = task_dir_for(task_id)
+def list_task_artifacts(run_dir: Path) -> List[str]:
     if not run_dir.is_dir():
         return []
     return sorted(p.name for p in run_dir.iterdir() if p.is_file())
 
 
 def cmd_status(args: argparse.Namespace) -> int:
+    run_dir, scope, _ = resolve_existing_task_dir(
+        args.task,
+        workdir=args.workdir,
+        explicit_run_dir=args.run_dir,
+    )
     terminals = list_task_terminals(args.task, include_finished=args.all)
-    artifacts = list_task_artifacts(args.task)
-    run_dir = task_dir_for(args.task)
+    artifacts = list_task_artifacts(run_dir)
+    meta = read_task_meta(run_dir)
 
     if args.json:
         print(
             json.dumps(
                 {
                     "task_id": args.task,
+                    "scope": scope,
                     "runtime_dir": str(run_dir) if run_dir.is_dir() else None,
+                    "meta": meta or None,
                     "artifacts": artifacts,
                     "terminals": terminals,
                 },
@@ -662,9 +834,9 @@ def cmd_status(args: argparse.Namespace) -> int:
 
     print(f"Task: {args.task}")
     if run_dir.is_dir():
-        print(f"Runtime dir: {run_dir} ({', '.join(artifacts) if artifacts else 'empty'})")
+        print(f"Runtime dir ({scope}): {run_dir} ({', '.join(artifacts) if artifacts else 'empty'})")
     else:
-        print(f"Runtime dir: {run_dir} (not created)")
+        print(f"Runtime dir ({scope}): {run_dir} (not created)")
 
     if not terminals:
         print("Terminals: none")
@@ -715,8 +887,14 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
     # Kill L2 workers before L1 coordinator to avoid cascading race errors
     targets.sort(key=lambda t: ROLE_CLEANUP_ORDER.get(str(t.get("role")), 99))
 
-    run_dir = task_dir_for(args.task)
+    run_dir, scope, _ = resolve_existing_task_dir(
+        args.task,
+        workdir=args.workdir,
+        explicit_run_dir=args.run_dir,
+    )
     will_clean_dir = bool(args.clean_dir and run_dir.is_dir())
+    if will_clean_dir:
+        assert_safe_rmtree_target(run_dir)
 
     actions: List[Dict[str, Any]] = []
     for t in targets:
@@ -807,20 +985,272 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
     return 1 if errors else 0
 
 
+def list_all_hc_terminals() -> Tuple[Optional[Dict[str, Dict[str, int]]], Optional[str]]:
+    """Query `hc ls --all --json` and aggregate live/total terminal counts per hc.task."""
+    try:
+        data = run_json_cmd(["hc", "ls", "--all", "--json"])
+    except LauncherError as exc:
+        return None, exc.message
+
+    terminals = data.get("terminals") if isinstance(data, dict) else None
+    if not isinstance(terminals, list):
+        return {}, None
+
+    counts: Dict[str, Dict[str, int]] = {}
+    for t in terminals:
+        if not isinstance(t, dict):
+            continue
+        labels = t.get("labels") if isinstance(t.get("labels"), dict) else None
+        if labels is None:
+            addr = t.get("address")
+            detail = get_caller_info(str(addr)) if addr else {}
+            labels = detail.get("labels") if isinstance(detail.get("labels"), dict) else {}
+        task_id = labels.get("hc.task")
+        if not task_id:
+            continue
+        bucket = counts.setdefault(str(task_id), {"live": 0, "total": 0})
+        bucket["total"] += 1
+        if t.get("state") == "live":
+            bucket["live"] += 1
+    return counts, None
+
+
+def scan_run_entries(
+    workdir: str,
+    scope: str,
+    runs_root: Optional[str],
+) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Dict[str, int]]], Optional[str]]:
+    """Scan managed run directories and join with live/total hc terminal counts."""
+    roots: List[Tuple[Path, str]] = []
+    if runs_root:
+        roots.append((Path(runs_root).expanduser().resolve(), "custom"))
+    else:
+        wd = Path(workdir or ".").expanduser().resolve()
+        repo_root = detect_git_main_root(wd)
+        if scope in ("all", "project") and repo_root is not None:
+            roots.append((repo_root / PROJECT_RUNS_DIRNAME, "project"))
+        if scope in ("all", "tmp"):
+            roots.append((TMP_RUNS_ROOT, "tmp"))
+
+    hc_counts, hc_warn = list_all_hc_terminals()
+    now = datetime.now(timezone.utc)
+    entries: List[Dict[str, Any]] = []
+    seen_paths: set[Path] = set()
+
+    for root, root_scope in roots:
+        if not root.is_dir():
+            continue
+        for child in sorted(root.iterdir()):
+            if not child.is_dir():
+                continue
+            resolved = child.resolve()
+            if resolved in seen_paths:
+                continue
+            seen_paths.add(resolved)
+
+            meta = read_task_meta(child)
+            task_id = str(meta.get("task_id") or child.name)
+            created_dt = parse_iso_timestamp(meta.get("created_at"))
+            if created_dt is None:
+                try:
+                    created_dt = datetime.fromtimestamp(child.stat().st_mtime, tz=timezone.utc)
+                except OSError:
+                    created_dt = now
+            age_days = max(0.0, (now - created_dt).total_seconds() / 86400.0)
+            artifacts = sorted(p.name for p in child.iterdir() if p.is_file())
+
+            if hc_counts is None:
+                live_count: Optional[int] = None
+                total_count: Optional[int] = None
+                state = "unknown"
+            else:
+                bucket = hc_counts.get(task_id, {"live": 0, "total": 0})
+                live_count = bucket["live"]
+                total_count = bucket["total"]
+                state = "active" if live_count > 0 else "orphan"
+
+            entries.append(
+                {
+                    "task_id": task_id,
+                    "scope": str(meta.get("scope") or root_scope),
+                    "state": state,
+                    "live_terminals": live_count,
+                    "total_terminals": total_count,
+                    "artifact_count": len(artifacts),
+                    "artifacts": artifacts,
+                    "age_days": round(age_days, 3),
+                    "age_human": format_age(age_days),
+                    "created_at": created_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "project": str(meta.get("project") or "-"),
+                    "workdir": meta.get("workdir"),
+                    "path": str(child),
+                }
+            )
+
+    entries.sort(key=lambda e: (0 if e["state"] == "active" else 1, e["age_days"], e["task_id"]))
+    return entries, hc_counts, hc_warn
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    entries, _, hc_warn = scan_run_entries(
+        workdir=args.workdir,
+        scope=args.scope,
+        runs_root=args.runs_root,
+    )
+    if hc_warn and not args.json:
+        eprint(f"warning: could not query hc terminals ({hc_warn}); terminal counts unknown")
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "scope": args.scope,
+                    "hc_warning": hc_warn,
+                    "runs": entries,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
+    if not entries:
+        print("No managed hc-subagent run directories found.")
+        return 0
+
+    headers = ("TASK", "SCOPE", "STATE", "LIVE/TOT", "FILES", "AGE", "PROJECT", "PATH")
+    rows = [
+        (
+            e["task_id"],
+            e["scope"],
+            e["state"],
+            f"{e['live_terminals']}/{e['total_terminals']}" if e["live_terminals"] is not None else "?/?",
+            str(e["artifact_count"]),
+            e["age_human"],
+            e["project"],
+            e["path"],
+        )
+        for e in entries
+    ]
+    widths = [max(len(h), *(len(r[i]) for r in rows)) for i, h in enumerate(headers)]
+    fmt = "  ".join(f"{{:<{w}}}" for w in widths)
+    print(fmt.format(*headers))
+    for row in rows:
+        print(fmt.format(*row))
+    return 0
+
+
+def cmd_prune(args: argparse.Namespace) -> int:
+    if args.older_than < 0:
+        raise LauncherError("--older-than must be >= 0", exit_code=2)
+
+    entries, hc_counts, hc_warn = scan_run_entries(
+        workdir=args.workdir,
+        scope=args.scope,
+        runs_root=args.runs_root,
+    )
+    if hc_counts is None and not args.force:
+        raise LauncherError(
+            f"Cannot verify live hc terminals ({hc_warn}); pass --force to prune without hc check",
+            exit_code=1,
+        )
+
+    candidates: List[Dict[str, Any]] = []
+    skipped_active: List[Dict[str, Any]] = []
+    skipped_recent: List[Dict[str, Any]] = []
+    for e in entries:
+        if e["state"] == "active":
+            skipped_active.append(e)
+            continue
+        if e["age_days"] < args.older_than:
+            skipped_recent.append(e)
+            continue
+        assert_safe_rmtree_target(Path(e["path"]))
+        candidates.append(e)
+
+    if args.dry_run:
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "dry_run": True,
+                        "older_than_days": args.older_than,
+                        "hc_warning": hc_warn,
+                        "would_remove": candidates,
+                        "skipped_active": skipped_active,
+                        "skipped_recent": skipped_recent,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        else:
+            if not candidates:
+                print("Nothing to prune.")
+            for e in candidates:
+                print(f"[dry-run] remove {e['path']} (task={e['task_id']}, scope={e['scope']}, age={e['age_human']})")
+            if skipped_active:
+                print(f"Skipped active tasks ({len(skipped_active)}): {', '.join(e['task_id'] for e in skipped_active)}")
+            if skipped_recent:
+                print(f"Skipped recent tasks (< {args.older_than}d): {len(skipped_recent)}")
+        return 0
+
+    removed: List[str] = []
+    errors: List[str] = []
+    for e in candidates:
+        target = Path(e["path"])
+        try:
+            shutil.rmtree(target)
+            removed.append(str(target))
+        except OSError as exc:
+            errors.append(f"{target}: {exc}")
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "older_than_days": args.older_than,
+                    "hc_warning": hc_warn,
+                    "removed": removed,
+                    "skipped_active": [e["task_id"] for e in skipped_active],
+                    "skipped_recent": [e["task_id"] for e in skipped_recent],
+                    "errors": errors,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+    else:
+        if removed:
+            for p in removed:
+                print(f"Removed: {p}")
+        else:
+            print("Nothing pruned.")
+        if skipped_active:
+            print(f"Skipped active tasks ({len(skipped_active)}): {', '.join(e['task_id'] for e in skipped_active)}")
+        for err in errors:
+            eprint(f"warning: {err}")
+    return 1 if errors else 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="hc-subagent.py",
-        description="Manage hc-subagent workflows (init, spawn, status, cleanup).",
+        description="Manage hc-subagent workflows (init, spawn, status, cleanup, list, prune).",
     )
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
     # init
-    p_init = sub.add_parser("init", help="Initialize /tmp/hc-<task-id>/ and task.md skeleton")
+    p_init = sub.add_parser(
+        "init",
+        help="Initialize <repo>/.hc-runs/<task-id>/ (or /tmp/hc-runs/<task-id>/) with task.md and meta.json",
+    )
     p_init.add_argument("--task", required=True, help="Task ID (e.g. auth-fix)")
     p_init.add_argument("--goal", help="Frozen task goal")
     p_init.add_argument("--scope", action="append", help="Allowed file/dir scope (repeatable)")
     p_init.add_argument("--verify", action="append", help="Required verification command (repeatable)")
     p_init.add_argument("--workdir", default=".", help="Workspace directory (default: current dir)")
+    p_init.add_argument("--run-dir", help="Override runtime directory (default: <repo>/.hc-runs/<task-id> or /tmp/hc-runs/<task-id>)")
     p_init.add_argument("--max-rounds", type=int, default=3, help="Max coord iterations (default: 3)")
     p_init.add_argument("--parent", help="L0 parent terminal ID (default: $HC_TERMINAL_ID)")
     p_init.add_argument("--force", action="store_true", help="Overwrite existing task.md")
@@ -857,6 +1287,8 @@ def build_parser() -> argparse.ArgumentParser:
     # status
     p_status = sub.add_parser("status", help="List terminals and artifacts for a task")
     p_status.add_argument("--task", required=True, help="Task ID")
+    p_status.add_argument("--workdir", default=".", help="Workspace directory for resolving .hc-runs/ (default: current dir)")
+    p_status.add_argument("--run-dir", help="Explicit runtime directory override")
     p_status.add_argument("--all", action="store_true", help="Include finished terminals")
     p_status.add_argument("--json", action="store_true", help="Output JSON")
     p_status.set_defaults(func=cmd_status)
@@ -864,11 +1296,32 @@ def build_parser() -> argparse.ArgumentParser:
     # cleanup
     p_clean = sub.add_parser("cleanup", help="Kill/rm terminals for a task")
     p_clean.add_argument("--task", required=True, help="Task ID")
+    p_clean.add_argument("--workdir", default=".", help="Workspace directory for resolving .hc-runs/ (default: current dir)")
+    p_clean.add_argument("--run-dir", help="Explicit runtime directory override")
     p_clean.add_argument("--role", choices=SUPPORTED_ROLES, help="Only clean terminals of this role")
-    p_clean.add_argument("--clean-dir", action="store_true", help="Also delete /tmp/hc-<task-id>/")
+    p_clean.add_argument("--clean-dir", action="store_true", help="Also delete the task runtime directory")
     p_clean.add_argument("--dry-run", action="store_true", help="Preview cleanup actions without executing")
     p_clean.add_argument("--json", action="store_true", help="Output JSON")
     p_clean.set_defaults(func=cmd_cleanup)
+
+    # list
+    p_list = sub.add_parser("list", help="List managed run directories in <repo>/.hc-runs/ and /tmp/hc-runs/")
+    p_list.add_argument("--workdir", default=".", help="Workspace directory for locating <repo>/.hc-runs/ (default: current dir)")
+    p_list.add_argument("--scope", choices=LIST_SCOPES, default="all", help="Which scopes to scan (default: all)")
+    p_list.add_argument("--runs-root", help="Scan an explicit runs container directory instead of defaults")
+    p_list.add_argument("--json", action="store_true", help="Output JSON")
+    p_list.set_defaults(func=cmd_list)
+
+    # prune
+    p_prune = sub.add_parser("prune", help="Remove orphan run directories with no live hc terminals")
+    p_prune.add_argument("--workdir", default=".", help="Workspace directory for locating <repo>/.hc-runs/ (default: current dir)")
+    p_prune.add_argument("--scope", choices=LIST_SCOPES, default="all", help="Which scopes to prune (default: all)")
+    p_prune.add_argument("--runs-root", help="Prune an explicit runs container directory instead of defaults")
+    p_prune.add_argument("--older-than", type=float, default=0.0, help="Only prune orphan dirs older than N days (default: 0)")
+    p_prune.add_argument("--force", action="store_true", help="Allow pruning even if `hc ls` is unavailable")
+    p_prune.add_argument("--dry-run", action="store_true", help="Preview directories to remove without deleting")
+    p_prune.add_argument("--json", action="store_true", help="Output JSON")
+    p_prune.set_defaults(func=cmd_prune)
 
     return parser
 
