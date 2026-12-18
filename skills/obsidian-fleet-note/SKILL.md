@@ -1,6 +1,6 @@
 ---
 name: obsidian-fleet-note
-description: Create and organize standalone FleetNote capture notes in the user's Obsidian inbox. Use when the user asks to record, capture,整理、沉淀或引用网页、Git 项目、本地文档等内容为一篇独立笔记。
+description: Create and organize standalone FleetNote capture notes in the user's Obsidian inbox (`<vault>/00-InBox&FleetNote/`). Use ONLY when the user explicitly asks to save to Obsidian / FleetNote / Inbox, or asks to capture external sources (web pages, articles, books, Git repos, cross-project reading notes) into the personal Obsidian knowledge base. Do NOT hijack generic "整理成文档 / 落到 note 中" requests, repo-internal `docs/`, or local agent/skill practice notes.
 ---
 
 # Obsidian FleetNote
@@ -8,6 +8,11 @@ description: Create and organize standalone FleetNote capture notes in the user'
 Read [the decision log](references/decision-log.md) when changing this skill or when a capture workflow boundary is ambiguous.
 
 Create one self-contained note for one captured topic. A note may synthesize multiple heterogeneous sources. Keep the workflow lightweight and never modify other notes.
+
+## Scope Boundary
+
+- Use this skill only for personal Obsidian FleetNote captures (explicitly requested for Obsidian / FleetNote / Inbox, or capturing external reading/web/repo sources into the personal knowledge base).
+- Do not use this skill for repo-internal engineering docs (`docs/`, `README.md`), Skill `references/`, or local workflow/agent practice notes (e.g. `~/.agents/local/notes/`). When a user says only "整理成文档" or "落到 note 中" without naming Obsidian, defer to `doc-placement-guard` and confirm the destination first.
 
 ## Destination
 
