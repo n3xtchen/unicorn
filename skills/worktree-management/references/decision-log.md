@@ -99,7 +99,7 @@ skill 不默认使用：
 本次需求中的 decision log 是 skill 的设计记录，应放在：
 
 ```text
-<repo>/skills/worktree-management/references/decision-log.md
+skills/worktree-management/references/decision-log.md
 ```
 
 它记录目标、设计修正和固定边界，供后续维护 skill 时参考。不会要求每次 worktree 操作都在仓库中创建 `.pi/.../decision-log.md`，避免把 skill 设计文档和项目运行时状态混在一起。
@@ -125,6 +125,19 @@ skill 不默认使用：
 影响：若仅靠人工记忆判断是否挂有 release tag，合并时容易误选 `squash` 或 `rebase`，导致已有 tag 脱离 `master` 主线；同时与 `git-delivery-governance` 的默认策略倾向缺乏统一口径。
 
 最终边界：合并前必须检查 `git tag --merged SOURCE --no-merged TARGET`。存在 tag 时仅允许 `--ff-only` 或 `--no-ff`，禁用 `squash`/`rebase`；无 tag 时按“干净无分叉推荐 `--ff-only`、需留合入节点或有分叉推荐 `--no-ff`、未共享且提交琐碎的个人分支可提议 `squash`”给出建议并由用户确认。
+
+## 2026-12-23：补齐 fast-forward 脏主分支安全路径与 hc 终端收尾流程
+
+事实：在合并某特性分支（含独立 worktree 与两个关联 `hc` 终端）的实战中暴露出三个典型问题：
+
+1. 目标 `main` 存在大型未提交重构改动且与源分支有 6 个重叠文件，直接 `merge --ff-only` 被阻断，但两者语义完全正交；合入后还发现新文档中仍残留旧卷名（如 `old_volume`）的语义漂移；
+2. 沙箱无权访问兄弟 worktree 目录，导致 `git worktree list` 误报 `prunable`，实际上目录和未关闭的 `hc` 终端均仍存活；
+3. 收尾涉及 `hc` 终端、worktree 和本地分支三类资源，需要严格按 `cwd` 精确匹配终端，并保持「关闭 `hc` / 移除 worktree」与「删除本地分支」的独立确认边界。
+
+最终边界：
+
+- 常规情况仍禁止强行 `stash`/`reset`/`clean`；仅在用户显式要求对 dirty 目标分支执行 `--ff-only` 时，允许在逐文件核对无语义冲突后走 `git stash push`（不含 `-u`）→ `git merge --ff-only` → `git stash pop`，并主动检查新合入文档/配置的语义漂移；
+- 新增「六、合入后完整收尾」流程：串联 `ff-only` 复核 → 按 `hc get --json` 的 `cwd` 精确匹配并关闭 `hc` 终端 → 核实非沙箱假 `prunable` 后清理干净 worktree → 独立确认后 `git branch -d` → 复核。
 
 ## 当前固定边界
 

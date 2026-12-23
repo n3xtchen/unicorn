@@ -245,7 +245,13 @@ SOURCE 的确认下游 worktree 均已合并到 TARGET。
 - 没有其他进程正在使用目标 worktree；
 - 不会覆盖 parent worktree 的用户改动。
 
-禁止在 dirty worktree 中通过 stash、reset、checkout 或 clean 强行制造干净状态。应使用独立临时 worktree，或停下请求用户处理。
+禁止在 dirty worktree 中通过 `reset`、`checkout` 或 `clean` 强行制造干净状态。
+
+- **常规情况**：使用独立临时 worktree，或停下请求用户处理未提交改动。
+- **fast-forward 合并且目标分支有未提交改动（显式授权例外）**：仅当用户明确要求对当前 dirty 分支执行 `--ff-only` 且确需保留本地改动时，按以下只读预检后再执行：
+  1. 用 `git show --stat <SOURCE>` 与 `git diff --name-only` 找出重叠文件，逐一核对两边 diff 是否语义正交；若存在语义冲突，立即停下交由用户决策。
+  2. 执行 `git stash push -m "temp-before-ff-<branch>"`（不带 `-u`，保持未跟踪文件原地不动）→ `git merge --ff-only <SOURCE>` → `git stash pop`。若 `stash pop` 冲突，保留现场并停下报告（stash 不会被丢弃）。
+  3. 恢复后检查新合入的文档/配置与本地未提交改动之间是否存在**语义漂移**（如本地改动将 `old_volume` 迁移为 `new_volume`，而新合入文档仍引用旧名称），发现后主动提示或按用户确认修正。
 
 ### 合并后复核
 
@@ -326,14 +332,45 @@ git worktree remove --force <exact-path>
 
 不要使用宽泛的 glob、批量 `rm -rf` 或“删除所有 worktree”的脚本。
 
-## 六、异常与安全处理
+## 六、合入后完整收尾（fast-forward → hc 终端 → worktree → 本地分支）
+
+当任务通过 `hc`（`herdr-core`）子终端在独立 worktree 中完成时，按以下顺序收尾，确保不误杀其他任务终端、不误删未合入 worktree：
+
+1. **fast-forward 合并与复核**：按「三、四」完成合并前检查（tag 锚点、下游 worktree、重叠 diff）并执行 `git merge --ff-only <SOURCE>`，确认 `git merge-base --is-ancestor <SOURCE> <TARGET>` 通过；同时检查新合入文档/配置与本地未提交改动间的语义漂移。
+2. **盘点并核实关联 `hc` 终端**：
+   - 运行 `hc ls` 找到标签或标题匹配目标 worktree 的终端；
+   - 逐个执行 `hc get <addr> --json`，**严格以 `cwd` 字段**精确匹配目标 worktree 路径（不凭模糊名称猜测）；
+   - 确认目标终端 `status.state` 为 `done` 或 `idle`（若仍为 `working` / `running` / `blocked`，先停下报告，不得直接强杀）。
+   - 同时检查 `python3 ~/.agents/skills/hc-subagent/scripts/hc-subagent.py list` 中是否存在关联的 `.hc-runs/<task-id>` 目录（若存在，按 `hc-subagent` 流程处理或保留待确认）。
+3. **关闭并移除关联 `hc` 终端**（需用户确认或已在指令中明确要求关闭对应 `hc`）：
+
+   ```bash
+   hc kill <addr> && hc rm <addr>
+   ```
+
+4. **核实并清理 worktree**：
+   - 在有权限的环境中核实 `<exact-path>` 确实存在且 `git -C <exact-path> status --porcelain=v1` 干净；
+   - **警惕沙箱假 `prunable`**：在受限沙箱（如无法访问兄弟 worktree 目录的 macOS 沙箱）中，`git worktree list` 可能把实际存在的 worktree 误报为 `prunable gitdir 文件指向一个不存在的位置`。**严禁仅凭沙箱输出执行 `git worktree prune`**；应先在可访问该路径的环境确认目录真实状态。
+   - 干净 worktree 使用 `git worktree remove <exact-path>`；不触碰其他 parent 分支或无关 worktree。
+5. **删除本地分支（独立确认）**：
+   - 若用户未明确点名 branch 名称，在清理完 worktree 后单独询问；
+   - 用户明确确认后执行 `git branch -d <exact-branch>`（禁止默认使用 `-D`）。
+6. **执行后复核**：
+
+   ```bash
+   git worktree list
+   git branch -vv
+   hc ls
+   ```
+
+## 七、异常与安全处理
 
 立即停止并报告以下情况：
 
 - worktree 有未提交或未跟踪内容，但用户没有明确说要丢弃；
 - worktree 中有只存在于该 worktree 分支的提交；
-- agent 仍处于 running 或 waiting 状态；
-- worktree 被锁定、路径不存在或 Git 元数据损坏；
+- agent 或对应 `hc` 终端仍处于 `running` / `working` / `waiting` / `blocked` 状态；
+- worktree 被锁定、路径不存在或 Git 元数据损坏（注意先排除沙箱权限导致的假 `prunable`）；
 - 当前分支是 detached HEAD 且用户没有指定基准；
 - 分支关系无法从 reflog 和提交图可靠判断；
 - 目标分支在盘点后发生漂移；
