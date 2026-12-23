@@ -101,7 +101,7 @@ L1 在 `max_rounds` 上限内自主迭代，仅在以下 4 类情况暂停并向
 
 ```bash
 # 1. 初始化任务运行目录（Git 仓内默认 <repo>/.hc-runs/<task-id>/，非 Git 回退 /tmp/hc-runs/<task-id>/）
-python3 skills/hc-subagent/scripts/hc-subagent.py init \
+python3 ~/.agents/skills/hc-subagent/scripts/hc-subagent.py init \
     --task auth-fix \
     --goal "修复 token 刷新竞态并补齐单测" \
     --scope "src/auth/ 及 tests/auth/" \
@@ -109,7 +109,7 @@ python3 skills/hc-subagent/scripts/hc-subagent.py init \
     --workdir "$PWD"
 
 # 2. 预览（--dry-run）或实际拉起 L1 协调者（继承当前 CLI 与模型）
-python3 skills/hc-subagent/scripts/hc-subagent.py spawn \
+python3 ~/.agents/skills/hc-subagent/scripts/hc-subagent.py spawn \
     --role coord \
     --task auth-fix \
     --cwd "$PWD" \
@@ -117,7 +117,7 @@ python3 skills/hc-subagent/scripts/hc-subagent.py spawn \
     --dry-run
 
 # 3. 异构模型拉起只读评审（例：claude 或 pi）
-python3 skills/hc-subagent/scripts/hc-subagent.py spawn \
+python3 ~/.agents/skills/hc-subagent/scripts/hc-subagent.py spawn \
     --role review \
     --task auth-fix \
     --cwd "$PWD" \
@@ -125,16 +125,16 @@ python3 skills/hc-subagent/scripts/hc-subagent.py spawn \
     --prompt-file .hc-runs/auth-fix/review-prompt-r1.md
 
 # 4. 按 hc.task 查看本任务全部终端与运行目录产物
-python3 skills/hc-subagent/scripts/hc-subagent.py status --task auth-fix
+python3 ~/.agents/skills/hc-subagent/scripts/hc-subagent.py status --task auth-fix
 
 # 5. 用户确认收尾后预览并清理任务终端与运行目录
-python3 skills/hc-subagent/scripts/hc-subagent.py cleanup --task auth-fix --clean-dir --dry-run
-python3 skills/hc-subagent/scripts/hc-subagent.py cleanup --task auth-fix --clean-dir
+python3 ~/.agents/skills/hc-subagent/scripts/hc-subagent.py cleanup --task auth-fix --clean-dir --dry-run
+python3 ~/.agents/skills/hc-subagent/scripts/hc-subagent.py cleanup --task auth-fix --clean-dir
 
 # 6. 巡检与安全回收项目内 .hc-runs/ 与 /tmp/hc-runs/ 中的孤儿目录
-python3 skills/hc-subagent/scripts/hc-subagent.py list
-python3 skills/hc-subagent/scripts/hc-subagent.py prune --older-than 7 --dry-run
-python3 skills/hc-subagent/scripts/hc-subagent.py prune --older-than 7
+python3 ~/.agents/skills/hc-subagent/scripts/hc-subagent.py list
+python3 ~/.agents/skills/hc-subagent/scripts/hc-subagent.py prune --older-than 7 --dry-run
+python3 ~/.agents/skills/hc-subagent/scripts/hc-subagent.py prune --older-than 7
 ```
 
 ## 8. 执行流程
