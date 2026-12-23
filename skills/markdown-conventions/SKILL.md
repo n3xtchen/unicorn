@@ -42,6 +42,7 @@ Read [decision-log.md](references/decision-log.md) before changing this skill or
 ```bash
 ~/.agents/skills/markdown-conventions/scripts/mdlint.sh <file.md> [more.md ...]
 ~/.agents/skills/markdown-conventions/scripts/mdlint.sh --fix <file.md>   # 先试自动修
+~/.agents/skills/markdown-conventions/scripts/check-links.py <file.md | dir>  # 校验本地相对链接
 ```
 
 改动表格单元格之后尤其必须重跑：MD060 几乎都是"在已对齐的表格里手改了一个格子"造成的。
