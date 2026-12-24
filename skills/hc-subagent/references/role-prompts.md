@@ -92,15 +92,15 @@
     - 第 1 轮：准备 `<run_dir>/dev-prompt-r1.md`，使用脚本启动 `dev`：
       `python3 <skill_dir>/scripts/hc-subagent.py spawn --role dev --task <task-id> --cwd <workdir> --prompt-file <run_dir>/dev-prompt-r1.md <可选 dev CLI/模型覆写>`
     - 若 `first_message.sent` 为 `false`，先用 `hc read <dev_addr>` 排查启动弹窗后再决定下一步。
-    - 第 N > 1 轮：默认直接向活 `dev` 终端发送返修指令：`hc send <dev_addr> "<针对 review-r(N-1).md 中 P0/P1 的修改要求，产物写入 <run_dir>/dev-rN.md，完成后汇报>"`。
+    - 第 N > 1 轮（落盘 + 复用活终端）：先将本轮返修指令写入 `<run_dir>/dev-prompt-r<N>.md`，再向活 `dev` 终端发送简短触发消息：`hc send <dev_addr> "Round N rework: read <run_dir>/dev-prompt-r<N>.md ..."`。
 2. **等待 `dev` 停稳**：
     - 每次工具调用只执行一次 `hc wait --children any --timeout 180`（严禁 `sleep` 或 shell 循环）。
-    - 收到 `dev` 完成汇报后，读取 `<run_dir>/dev-r<N>.md` 确认改动文件、验收命令与实际输出是否符合 `task.md`。
+    - 收到 `dev` 完成汇报后，读取 `<run_dir>/dev-r<N>.md` 确认改动文件、验收命令与实际输出是否符合 `task.md`；若发现本地环境差异，将实测通过命令透传给后续轮次与 `review`。
 3. **派发或唤醒 `review`**：
     - 确认 `dev` 已停稳且没有在运行命令后，再唤醒 `review`。
     - 第 1 轮：准备 `<run_dir>/review-prompt-r1.md`，使用脚本启动 `review`：
       `python3 <skill_dir>/scripts/hc-subagent.py spawn --role review --task <task-id> --cwd <workdir> --prompt-file <run_dir>/review-prompt-r1.md <可选 review CLI/模型覆写>`
-    - 第 N > 1 轮：默认复用活 `review` 终端（`hc send <review_addr> "..."`）；仅当上轮触发大幅返工或需要异构模型二审时，才新开干净评审终端（可指定新 `--name` 与新模型）。
+    - 第 N > 1 轮（落盘 + 复用活终端）：先将本轮复审指令写入 `<run_dir>/review-prompt-r<N>.md`，再向活 `review` 终端发送简短触发消息；仅当上轮触发大幅返工或需要异构模型二审时，才新开干净评审终端（可指定新 `--name` 与新模型）。
 4. **等待 `review` 停稳并判定**：
     - 单次工具调用执行 `hc wait --children any --timeout 180`。
     - 若收到 `review` 汇报 `output in terminal`（因只读护栏无法写 `<run_dir>`）或检测到 `<run_dir>/review-r<N>.md` 不存在，由具备写权限的 `coord` 执行 `hc read <review_addr> --lines 300` 采集其终端输出并代为写入 `<run_dir>/review-r<N>.md`，再继续判定。
@@ -140,19 +140,20 @@
 ## 第 1 轮工作要求
 
 1. 在 `<workdir>` 按 `task.md` 完成实现或修复。
-2. 在修改后实际运行 `task.md` 中规定的全部验收命令，并记录原始输出。
-3. 将本轮结果写入 `<run_dir>/dev-r1.md`（格式包含：改动文件清单、核心变更说明、实际验证命令与输出、未尽事项）。
-4. 完成后执行反向汇报并待命（勿退出进程）：
+2. 交付前重点自检：跨模块/跨特性状态残留、读写或导入导出对称性（往返验证）、边界条件与时间/时钟源一致性，以及参数校验前置与默认值陷阱。
+3. 在修改后实际运行 `task.md` 中规定的全部验收命令（优先无缓存参数）并记录原始输出；若本机环境存在差异，如实记录原始报错与实际可运行命令，严禁伪造通过。
+4. 将本轮结果写入 `<run_dir>/dev-r1.md`（格式包含：改动文件清单、核心变更说明、实际验证命令与输出、未尽事项）。
+5. 完成后执行反向汇报并待命（勿退出进程）：
    `hc send <coord_id> "done: dev round 1 completed; details in <run_dir>/dev-r1.md"`
    （若遇阻塞或需扩范围：`hc send <coord_id> "blocked: <原因>; details in <run_dir>/dev-r1.md"`）
 ```
 
-### 2.3 L2 开发者返修消息模板（dev-rN，复用终端）
+### 2.3 L2 开发者返修消息模板（dev-rN，先落盘再复用终端）
 
-第 N（`N > 1`）轮由 `coord` 直接通过 `hc send` 发给活 `dev` 终端：
+第 N（`N > 1`）轮由 `coord` 先将本轮返修要求写入 `<run_dir>/dev-prompt-r<N>.md`，再通过 `hc send` 触发活 `dev` 终端：
 
 ```text
-Round N rework: Read <run_dir>/review-r<N-1>.md and fix all P0/P1 findings within the scope of <run_dir>/task.md. Re-run all verification commands in task.md after your final edit, write the results to <run_dir>/dev-r<N>.md, then run: hc send <coord_id> "done: dev round <N> completed; details in <run_dir>/dev-r<N>.md"
+Round N rework: Read <run_dir>/dev-prompt-r<N>.md and <run_dir>/review-r<N-1>.md, fix all P0/P1 findings within the scope of <run_dir>/task.md, re-run verification commands, write <run_dir>/dev-r<N>.md, then run: hc send <coord_id> "done: dev round <N> completed; details in <run_dir>/dev-r<N>.md"
 ```
 
 ### 2.4 L2 评审者首轮模板（review-r1）
@@ -172,7 +173,7 @@ Round N rework: Read <run_dir>/review-r<N-1>.md and fix all P0/P1 findings withi
 ## 第 1 轮评审要求
 
 1. 在 `<workdir>` 核查实际改动（`git status --short`、`git diff` 及新增未跟踪文件），不能仅凭 `dev-r1.md` 口述判断。
-2. 逐项核对改动是否越界、逻辑是否正确、边界条件与错误处理是否完备、验证命令是否覆盖变更且真实通过。
+2. 逐项核对改动是否越界、逻辑是否正确、跨特性状态交互是否残留、读写/导入导出格式是否对称、测试断言是否真实覆盖负向与回查分支（识别假绿测试），并独立复跑验证命令。
 3. 生成按 `P0`（阻断）/ `P1`（主要）/ `P2`（次要）分级、包含明确结论（`PASS` 或 `CHANGES_REQUESTED`）的评审报告：
     - 若当前只读护栏允许写入 `<run_dir>`，首选写入 `<run_dir>/review-r1.md`，完成后执行：
       `hc send <coord_id> "done: review round 1 <PASS|CHANGES_REQUESTED>; details in <run_dir>/review-r1.md"`
@@ -181,12 +182,12 @@ Round N rework: Read <run_dir>/review-r<N-1>.md and fix all P0/P1 findings withi
 4. 汇报后保持待命，勿退出进程。
 ```
 
-### 2.5 L2 评审者复审消息模板（review-rN，复用终端）
+### 2.5 L2 评审者复审消息模板（review-rN，先落盘再复用终端）
 
-第 N（`N > 1`）轮由 `coord` 直接通过 `hc send` 发给活 `review` 终端：
+第 N（`N > 1`）轮由 `coord` 先将本轮复审要求写入 `<run_dir>/review-prompt-r<N>.md`，再通过 `hc send` 触发活 `review` 终端：
 
 ```text
-Round N re-review: Read <run_dir>/dev-r<N>.md and inspect the current workspace diff/files against <run_dir>/review-r<N-1>.md. Verify whether each previous P0/P1 finding is resolved without introducing regressions and check test evidence. Prefer writing <run_dir>/review-r<N>.md with an explicit PASS or CHANGES_REQUESTED verdict if allowed by your read-only mode, then run: hc send <coord_id> "done: review round <N> <PASS|CHANGES_REQUESTED>; details in <run_dir>/review-r<N>.md". If writing <run_dir> is blocked by read-only mode or sandbox, do NOT bypass it—print the full structured Markdown review report in the terminal instead, then run: hc send <coord_id> "done: review round <N> <PASS|CHANGES_REQUESTED>; output in terminal (read-only blocked write)".
+Round N re-review: Read <run_dir>/review-prompt-r<N>.md and <run_dir>/dev-r<N>.md, inspect the current workspace diff/files against <run_dir>/review-r<N-1>.md, and verify each previous P0/P1 finding plus test evidence. Prefer writing <run_dir>/review-r<N>.md with an explicit PASS or CHANGES_REQUESTED verdict if allowed by your read-only mode, then run: hc send <coord_id> "done: review round <N> <PASS|CHANGES_REQUESTED>; details in <run_dir>/review-r<N>.md". If writing <run_dir> is blocked by read-only mode or sandbox, do NOT bypass it—print the full structured Markdown review report in the terminal instead, then run: hc send <coord_id> "done: review round <N> <PASS|CHANGES_REQUESTED>; output in terminal (read-only blocked write)".
 ```
 
 ## 3. 标准交接产物格式

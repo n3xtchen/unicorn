@@ -149,11 +149,11 @@ python3 ~/.agents/skills/hc-subagent/scripts/hc-subagent.py prune --older-than 7
 
 ### 三角色串联模式（`orchestrate`）
 
-1. **L0 冻结与建档**：确认工作区路径（如需新建 worktree 先请示用户），执行 `hc-subagent.py init --task <task-id> ...` 获取 `<run_dir>`（默认 `<主仓根目录>/.hc-runs/<task-id>`，非 Git 回退 `/tmp/hc-runs/<task-id>`），并补全 `<run_dir>/task.md`。
+1. **L0 冻结与建档**：确认工作区路径（如需新建 worktree 先请示用户），优先读取目标仓 `Makefile` / `AGENTS.md` 的测试入口并做最小化探活确认验收命令在本机可执行，再运行 `hc-subagent.py init --task <task-id> ...` 获取 `<run_dir>`（默认 `<主仓根目录>/.hc-runs/<task-id>`，非 Git 回退 `/tmp/hc-runs/<task-id>`）并补全 `<run_dir>/task.md`。
 2. **L0 启动 L1**：按 [references/role-prompts.md](references/role-prompts.md) 第 2.1 节写入 `<run_dir>/coord-prompt.md`，运行 `hc-subagent.py spawn --role coord --task <task-id> ...`。
-3. **L1 自主串联 L2**：L1 读取 `<run_dir>/task.md`，严格串行驱动 `dev`（写入 `dev-r<N>.md` 并跑通验收命令）→ 停稳后唤醒 `review`（写入 `review-r<N>.md` 分级评审；若只读拦截无法写 `<run_dir>`，则终端输出并由 `coord` 通过 `hc read` 采集代写）→ 未清零 `P0`/`P1` 则复用终端返修与复审（默认最多 3 轮）。
+3. **L1 自主串联 L2**：L1 读取 `<run_dir>/task.md`，严格串行驱动 `dev`（写入 `dev-r<N>.md` 并跑通验收命令）→ 停稳后唤醒 `review`（写入 `review-r<N>.md` 分级评审；若只读拦截无法写 `<run_dir>`，则终端输出并由 `coord` 通过 `hc read` 采集代写）→ 未清零 `P0`/`P1` 则先落盘 `*-prompt-r<N>.md` 再复用终端返修与复审（默认最多 3 轮）。
 4. **L1 升级或交付 L0**：满足达标、超轮次、阻塞/报错或触及边界时，L1 写入 `<run_dir>/final.md` 并 `hc send <L0_ID>` 汇报，保留 L2 活终端。
-5. **L0 复核与收尾**：L0 阅读 `final.md` 并抽检仓库 `git diff` 与验证证据；向用户汇报，经确认后依次处理 Git 提交/合并及 `hc-subagent.py cleanup --task <task-id> --clean-dir`。
+5. **L0 复核与收尾**：L0 阅读 `final.md` 并抽检仓库 `git diff` 与验证证据；若本轮出现多轮返修、`P0` 缺陷或环境契约偏差，可在清理前按需调用 [task-retro](../task-retro/SKILL.md) Skill 蒸馏规则提案；经用户确认后依次处理 Git 提交/合并及 `hc-subagent.py cleanup --task <task-id> --clean-dir`。
 
 ## 9. Gotchas
 

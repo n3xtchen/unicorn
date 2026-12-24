@@ -805,6 +805,21 @@ def list_task_artifacts(run_dir: Path) -> List[str]:
     return sorted(p.name for p in run_dir.iterdir() if p.is_file())
 
 
+def check_artifact_warnings(artifacts: List[str]) -> List[str]:
+    """Check deterministic handoff invariants (e.g. dev-rN/review-rN paired with prompt-rN)."""
+    artifact_set = set(artifacts)
+    warnings: List[str] = []
+    for name in artifacts:
+        m = re.match(r"^(dev|review)-r(\d+)\.md$", name)
+        if not m:
+            continue
+        role, round_num = m.group(1), m.group(2)
+        expected_prompt = f"{role}-prompt-r{round_num}.md"
+        if expected_prompt not in artifact_set:
+            warnings.append(f"missing {expected_prompt} for {name}")
+    return warnings
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     run_dir, scope, _ = resolve_existing_task_dir(
         args.task,
@@ -813,6 +828,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     )
     terminals = list_task_terminals(args.task, include_finished=args.all)
     artifacts = list_task_artifacts(run_dir)
+    artifact_warnings = check_artifact_warnings(artifacts)
     meta = read_task_meta(run_dir)
 
     if args.json:
@@ -824,6 +840,7 @@ def cmd_status(args: argparse.Namespace) -> int:
                     "runtime_dir": str(run_dir) if run_dir.is_dir() else None,
                     "meta": meta or None,
                     "artifacts": artifacts,
+                    "artifact_warnings": artifact_warnings,
                     "terminals": terminals,
                 },
                 ensure_ascii=False,
@@ -837,6 +854,8 @@ def cmd_status(args: argparse.Namespace) -> int:
         print(f"Runtime dir ({scope}): {run_dir} ({', '.join(artifacts) if artifacts else 'empty'})")
     else:
         print(f"Runtime dir ({scope}): {run_dir} (not created)")
+    for warn in artifact_warnings:
+        print(f"Warning: {warn}")
 
     if not terminals:
         print("Terminals: none")
@@ -893,6 +912,7 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
         explicit_run_dir=args.run_dir,
     )
     will_clean_dir = bool(args.clean_dir and run_dir.is_dir())
+    artifact_warnings = check_artifact_warnings(list_task_artifacts(run_dir)) if will_clean_dir else []
     if will_clean_dir:
         assert_safe_rmtree_target(run_dir)
 
@@ -921,6 +941,7 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
                         "skipped_self": skipped_self,
                         "targets": actions,
                         "clean_dir": str(run_dir) if will_clean_dir else None,
+                        "artifact_warnings": artifact_warnings,
                     },
                     ensure_ascii=False,
                     indent=2,
@@ -936,6 +957,8 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
                 )
             if will_clean_dir:
                 print(f"[dry-run] remove directory {run_dir}")
+            for warn in artifact_warnings:
+                print(f"[dry-run] warning: {warn}")
         return 0
 
     errors: List[str] = []
@@ -967,6 +990,7 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
                     "cleaned": cleaned,
                     "skipped_self": skipped_self,
                     "removed_dir": removed_dir,
+                    "artifact_warnings": artifact_warnings,
                     "errors": errors,
                 },
                 ensure_ascii=False,
@@ -977,6 +1001,8 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
         print(f"Cleaned terminals for task '{args.task}': {', '.join(cleaned) if cleaned else 'none'}")
         if removed_dir:
             print(f"Removed directory: {removed_dir}")
+        for warn in artifact_warnings:
+            eprint(f"warning: {warn}")
         if skipped_self:
             print(f"Skipped caller terminal: {self_id}")
         for err in errors:
