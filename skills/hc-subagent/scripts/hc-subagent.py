@@ -433,7 +433,7 @@ def build_cli_command(
     mode: Optional[str],
     prompt_text: str,
     prompt_file: Optional[str],
-    keep_session: bool,
+    no_session: bool = False,
 ) -> List[str]:
     """Assemble safe interactive CLI arguments for agy, pi, claude, or codex."""
     if cli not in SUPPORTED_CLIS:
@@ -477,7 +477,7 @@ def build_cli_command(
             eprint("warning: --effort is ignored for pi CLI (use --thinking)")
         if mode:
             eprint("warning: --mode is ignored for pi CLI")
-        if not keep_session:
+        if no_session:
             cmd.append("--no-session")
         if is_readonly:
             cmd.extend(["--exclude-tools", "edit,write"])
@@ -673,7 +673,7 @@ def cmd_spawn(args: argparse.Namespace) -> int:
             mode=args.mode,
             prompt_text=prompt_text,
             prompt_file=prompt_file,
-            keep_session=args.keep_session,
+            no_session=args.no_session,
         )
 
     hc_cmd: List[str] = ["hc", "run", "--bg", "--json", "--name", name, "--cwd", cwd]
@@ -1300,7 +1300,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_spawn.add_argument("--template", help="Explicit hc template name")
     p_spawn.add_argument("--no-template", action="store_true", help="Disable auto-matching hc templates")
     p_spawn.add_argument("--no-inherit-model", action="store_true", help="Do not inherit caller --model")
-    p_spawn.add_argument("--keep-session", action="store_true", help="Do not pass --no-session to pi")
+    p_spawn.add_argument("--no-session", action="store_true", help="Pass --no-session to pi (ephemeral, do not persist session JSONL)")
     p_spawn.add_argument("--space", help="Explicit herdr.space ID")
     p_spawn.add_argument("--no-space", action="store_true", help="Omit herdr.space label")
     p_spawn.add_argument("--parent", help="Override parent terminal ID / hc.parent label")

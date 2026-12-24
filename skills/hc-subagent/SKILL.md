@@ -57,7 +57,7 @@ L1 在 `max_rounds` 上限内自主迭代，仅在以下 4 类情况暂停并向
 1. **模板优先**：未覆写 CLI/模型/推理参数，且本机 `hc templates` 存在匹配模板（`review` → `reviewer`/`review`，`dev`/`fix` → `implementer`/`dev`/`fix`，`coord` → `coordinator`/`coord`）时优先使用模板。
 2. **CLI 安全参数组装**：无匹配模板或指定覆写时，由 `hc-subagent.py spawn` 按 CLI 自动组装交互式参数：
     - `agy`：只读角色自动带 `--mode plan`，支持 `--model`、`--effort`，以 `-i` 传入首条指令。
-    - `pi`：默认带 `--no-session`，只读角色自动带 `--exclude-tools edit,write`，支持 `--provider`、`--model`、`--thinking`，通过 `@file` 附加长指令。
+    - `pi`：默认持久化会话（需临时不落盘时显式传 `--no-session`），只读角色自动带 `--exclude-tools edit,write`，支持 `--provider`、`--model`、`--thinking`，通过 `@file` 附加长指令。
     - `claude`：只读角色自动带 `--permission-mode plan`，支持 `--model`、`--effort`，以交互位置参数启动（禁用 `-p`/`--print` 一次性模式）。
     - `codex`：强制附加 `--no-daemon`（确保命令受 `hc` 管理），只读角色自动带 `--sandbox read-only`，支持 `--model` 与 `--effort`（映射为 `-c model_reasoning_effort=...`）。
 
