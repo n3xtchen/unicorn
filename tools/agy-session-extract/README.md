@@ -65,15 +65,38 @@ python3 tools/agy-session-extract/agy_extract.py extract \
     --out /tmp/f41af98f.json
 ```
 
+一键按 Session / 时间窗 / 项目 / 目录打包复盘或冷备包（`--out` 以 `.zip` 结尾自动压缩，支持 `--dry-run` 预览）：
+
+```bash
+# 按目录与时间窗只输出 session ID 列表（每行一个，方便与外部脚本串联）
+python3 tools/agy-session-extract/agy_extract.py list \
+    --dir /path/to/repo --since "2026-12-24 01:00" --until "2026-12-24 01:45" --format ids
+
+# 按具体会话 ID 打包完整备份（dialogue + full-trace.json + raw）
+python3 tools/agy-session-extract/agy_extract.py bundle \
+    --id <id1> --id <id2> \
+    --preset full \
+    --out /tmp/session-archive.zip
+
+# 按项目名 + 精确时间窗先预览再导出可读对话
+python3 tools/agy-session-extract/agy_extract.py bundle \
+    --project my-project --since "2026-12-24 01:00" --until "2026-12-24 01:45" --dry-run
+
+# 按当前目录 + 相对时间窗口快速导出
+python3 tools/agy-session-extract/agy_extract.py bundle \
+    --dir . --last 2h --preset review --out /tmp/recent-dialogue
+```
+
 ## 3. 子命令与核心参数
 
 | 子命令 | 用途 | 默认排序 |
 | --- | --- | --- |
 | `prefixes` | 按分隔符优先级（默认 `:：/-`）聚合并统计已命名会话的前缀 | 数量降序 |
-| `list` | 检索并列出匹配会话（支持 `table` / `json`） | 时间降序 |
+| `list` | 检索并列出匹配会话（支持 `table` / `json` / `ids`） | 时间降序 |
 | `extract` | 提取会话内容并输出到 stdout、单文件或目录 | 时间升序 |
+| `bundle` | 一键打包导出 `sessions-index.json` / `dialogue/` / `full-trace.json` / `raw/`（支持 `.zip`、`--dry-run`） | 时间升序 |
 
-### 3.1 过滤参数（`list` 与 `extract` 共用）
+### 3.1 过滤参数（`list`、`extract` 与 `bundle` 共用）
 
 | 参数 | 说明 |
 | --- | --- |
@@ -82,14 +105,25 @@ python3 tools/agy-session-extract/agy_extract.py extract \
 | `--regex <pattern>` | 按正则匹配标题 |
 | `--id <uuid-prefix>` | 按完整 ID 或前缀定位会话，可重复指定 |
 | `--workspace <str>` | 按工作区路径子串过滤 |
-| `--since / --until` | 按本地日期范围过滤（`YYYY-MM-DD`） |
+| `--project <name>` | 按工作区末级目录名精确匹配（如 `my-project`） |
+| `--dir <path>` | 按目录路径匹配工作区（自动解析绝对路径，支持 `.`） |
+| `--since / --until` | 按本地时间边界过滤，支持 `YYYY-MM-DD`、`YYYY-MM-DD HH:MM[:SS]` 或 ISO-8601 |
+| `--last <dur>` | 按相对时间窗口过滤（如 `30m`、`2h`、`1d`） |
 | `--named-only` | 仅保留有标题的会话 |
 | `--manual-only` | 仅保留通过 `annotations/*.pbtxt` 手动命名的会话 |
 | `--case-sensitive` | 开启大小写敏感匹配 |
 | `--strict-whitespace` | 保留标题首尾空白进行严格匹配 |
 | `--sort time\|title\|steps` | 指定排序字段，配合 `--asc` / `--desc` 使用 |
 
-### 3.2 提取视图（`extract --view`）
+### 3.2 `bundle` 打包预设（`--preset`）
+
+| 预设 | 包含内容 | 适用场景 |
+| --- | --- | --- |
+| `review` | `sessions-index.json` + `dialogue/` | 轻量复盘、喂模型提炼或博客摘录 |
+| `full`（默认） | `sessions-index.json` + `dialogue/` + `full-trace.json` + `raw/` | 完整案例归档（含原始 `transcript_full.jsonl` 与 `.pbtxt`） |
+| `raw` | `sessions-index.json` + `raw/` | 纯底层无损冷备 |
+
+### 3.3 提取视图（`extract --view`）
 
 | 视图 | 包含内容 | 适用场景 |
 | --- | --- | --- |
@@ -97,7 +131,7 @@ python3 tools/agy-session-extract/agy_extract.py extract \
 | `dialogue` | 用户 Prompt + 工具调用概览 + 压缩/报错节点 + 助手完整回复 | 喂给模型做跨会话交互复盘与经验提炼 |
 | `full` | 完整轨迹，额外包含工具调用参数、工具输出（`--max-tool-chars` 控制截断）与可选 `--include-thinking` | 排查 Agent 走偏原因与工具链瓶颈 |
 
-全局参数 `--source all|cli|app|ide` 可限定数据目录，`--gemini-dir` 可指定自定义根目录，`extract --redact-home` 会将本机家目录前缀替换为 `~`。
+全局参数 `--source all|cli|app|ide` 可限定数据目录，`--gemini-dir` 可指定自定义根目录，`--redact-home` 会将本机家目录前缀替换为 `~`（`bundle` 模式下仅作用于 `dialogue/` 与 `full-trace.json`，不改写 `raw/` 与 `sessions-index.json`）。
 
 ## 4. 自测
 

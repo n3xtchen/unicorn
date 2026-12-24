@@ -12,15 +12,18 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 import sys
+import tempfile
 from typing import Any
 from urllib.parse import unquote, urlparse
+import zipfile
 
 DEFAULT_SOURCES = ("antigravity-cli", "antigravity", "antigravity-ide")
 SOURCE_ALIASES = {
@@ -459,14 +462,77 @@ def load_sessions(gemini_dir: Path, source: str = "all") -> dict[str, SessionMet
     return sessions
 
 
+RELATIVE_DURATION_RE = re.compile(r"^(\d+)\s*(m|min|mins|h|hr|hrs|d|day|days)$", re.IGNORECASE)
+
+
+def _parse_relative_duration(spec: str) -> timedelta:
+    m = RELATIVE_DURATION_RE.match(spec.strip())
+    if not m:
+        raise ValueError(f"无效的相对时间窗口: {spec!r}（示例：30m、2h、1d）")
+    val = int(m.group(1))
+    if val <= 0:
+        raise ValueError(f"相对时间窗口必须为正整数: {spec!r}（示例：30m、2h、1d）")
+    unit = m.group(2).lower()
+    if unit.startswith("m"):
+        return timedelta(minutes=val)
+    if unit.startswith("h"):
+        return timedelta(hours=val)
+    return timedelta(days=val)
+
+
 def _parse_date_bound(date_str: str, is_end: bool) -> datetime:
-    dt = datetime.strptime(date_str, "%Y-%m-%d")
+    """解析时间边界：支持 YYYY-MM-DD、YYYY-MM-DD HH:MM[:SS]（本地时间）与 ISO-8601 带时区时间戳。"""
+    raw = date_str.strip()
     local_tz = datetime.now().astimezone().tzinfo
-    if is_end:
-        dt = dt.replace(hour=23, minute=59, second=59, microsecond=999999, tzinfo=local_tz)
-    else:
-        dt = dt.replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=local_tz)
-    return dt.astimezone(timezone.utc)
+
+    for fmt, has_sec, date_only in (
+        ("%Y-%m-%d", False, True),
+        ("%Y-%m-%d %H:%M", False, False),
+        ("%Y-%m-%dT%H:%M", False, False),
+        ("%Y-%m-%d %H:%M:%S", True, False),
+        ("%Y-%m-%dT%H:%M:%S", True, False),
+    ):
+        try:
+            dt = datetime.strptime(raw, fmt)
+            if date_only:
+                dt = dt.replace(
+                    hour=23 if is_end else 0,
+                    minute=59 if is_end else 0,
+                    second=59 if is_end else 0,
+                    microsecond=999999 if is_end else 0,
+                    tzinfo=local_tz,
+                )
+            elif not has_sec:
+                dt = dt.replace(
+                    second=59 if is_end else 0,
+                    microsecond=999999 if is_end else 0,
+                    tzinfo=local_tz,
+                )
+            else:
+                dt = dt.replace(microsecond=999999 if is_end else 0, tzinfo=local_tz)
+            return dt.astimezone(timezone.utc)
+        except ValueError:
+            continue
+
+    iso_dt = _parse_iso_datetime(raw)
+    if iso_dt is not None:
+        return iso_dt.astimezone(timezone.utc)
+    raise ValueError(f"无法解析时间参数: {date_str!r}（支持 YYYY-MM-DD、YYYY-MM-DD HH:MM 或 ISO-8601）")
+
+
+def _normalize_dir_path(path_str: str) -> str:
+    return str(Path(path_str).expanduser().resolve()).rstrip(os.sep) or os.sep
+
+
+def _workspace_matches_dir(workspace_path: str, target_dir: str, case_sensitive: bool) -> bool:
+    ws = workspace_path.rstrip(os.sep) or os.sep
+    tgt = target_dir.rstrip(os.sep) or os.sep
+    if not case_sensitive:
+        ws, tgt = ws.lower(), tgt.lower()
+    if ws == tgt:
+        return True
+    prefix = tgt if tgt == os.sep else tgt + os.sep
+    return ws.startswith(prefix)
 
 
 def filter_sessions(
@@ -477,8 +543,12 @@ def filter_sessions(
     regex: str | None = None,
     ids: list[str] | None = None,
     workspace: str | None = None,
+    project: str | None = None,
+    directory: str | None = None,
     since: str | None = None,
     until: str | None = None,
+    last: str | None = None,
+    now: datetime | None = None,
     named_only: bool = False,
     manual_only: bool = False,
     with_transcript_only: bool = False,
@@ -490,6 +560,12 @@ def filter_sessions(
     """按多条件过滤并排序会话。"""
     since_dt = _parse_date_bound(since, is_end=False) if since else None
     until_dt = _parse_date_bound(until, is_end=True) if until else None
+    if last:
+        ref_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        last_dt = ref_now - _parse_relative_duration(last)
+        since_dt = max(since_dt, last_dt) if since_dt is not None else last_dt
+
+    dir_norm = _normalize_dir_path(directory) if directory else None
     regex_flags = 0 if case_sensitive else re.IGNORECASE
     compiled_re = re.compile(regex, regex_flags) if regex else None
 
@@ -535,6 +611,16 @@ def filter_sessions(
             ws_q = workspace if case_sensitive else workspace.lower()
             ws_list = meta.workspaces
             if not any(ws_q in (w if case_sensitive else w.lower()) for w in ws_list):
+                continue
+
+        if project:
+            proj_q = project.strip() if case_sensitive else project.strip().lower()
+            ws_names = [Path(w).name for w in meta.workspaces if w]
+            if not any((n if case_sensitive else n.lower()) == proj_q for n in ws_names):
+                continue
+
+        if dir_norm:
+            if not any(_workspace_matches_dir(w, dir_norm, case_sensitive) for w in meta.workspaces):
                 continue
 
         if since_dt is not None:
@@ -1243,8 +1329,11 @@ def _add_filter_args(parser: argparse.ArgumentParser, default_asc: bool) -> None
     parser.add_argument("--regex", help="按正则匹配标题")
     parser.add_argument("--id", dest="ids", action="append", help="按会话 ID 或 ID 前缀匹配（可重复指定）")
     parser.add_argument("--workspace", help="按工作区路径子串过滤")
-    parser.add_argument("--since", help="起始日期（含），格式 YYYY-MM-DD（本地时间）")
-    parser.add_argument("--until", help="结束日期（含），格式 YYYY-MM-DD（本地时间）")
+    parser.add_argument("--project", help="按工作区项目名精确匹配（末级目录名，如 my-project）")
+    parser.add_argument("--dir", dest="directory", help="按目录路径匹配工作区（自动解析绝对路径，支持 .）")
+    parser.add_argument("--since", help="起始时间（含），支持 YYYY-MM-DD、YYYY-MM-DD HH:MM 或 ISO-8601")
+    parser.add_argument("--until", help="结束时间（含），支持 YYYY-MM-DD、YYYY-MM-DD HH:MM 或 ISO-8601")
+    parser.add_argument("--last", help="相对时间窗口（如 30m、2h、1d）")
     parser.add_argument("--named-only", action="store_true", help="仅保留有标题的会话")
     parser.add_argument("--manual-only", action="store_true", help="仅保留通过 annotations 手动命名的会话")
     parser.add_argument("--with-transcript-only", action="store_true", help="仅保留有可读记录的会话")
@@ -1275,10 +1364,16 @@ def _describe_query(args: argparse.Namespace) -> str:
         parts.append("id=" + ", ".join(args.ids))
     if args.workspace:
         parts.append(f"workspace={args.workspace!r}")
+    if getattr(args, "project", None):
+        parts.append(f"project={args.project!r}")
+    if getattr(args, "directory", None):
+        parts.append(f"dir={args.directory!r}")
     if args.since:
         parts.append(f"since={args.since}")
     if args.until:
         parts.append(f"until={args.until}")
+    if getattr(args, "last", None):
+        parts.append(f"last={args.last}")
     if args.named_only:
         parts.append("named-only")
     if args.manual_only:
@@ -1328,51 +1423,28 @@ def cmd_prefixes(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_list(args: argparse.Namespace) -> int:
-    sessions = load_sessions(Path(args.gemini_dir), source=args.source)
-    ascending = bool(args.ascending)
-    matched = filter_sessions(
-        sessions,
-        prefixes=args.prefix,
-        contains=args.contains,
-        regex=args.regex,
-        ids=args.ids,
-        workspace=args.workspace,
-        since=args.since,
-        until=args.until,
-        named_only=args.named_only,
-        manual_only=args.manual_only,
-        with_transcript_only=args.with_transcript_only,
-        case_sensitive=args.case_sensitive,
-        strict_whitespace=args.strict_whitespace,
-        sort_by=args.sort,
-        ascending=ascending,
-    )
-    if args.limit > 0:
-        matched = matched[: args.limit]
+def _session_index_payload(matched: list[SessionMeta]) -> list[dict[str, Any]]:
+    return [
+        {
+            "conversation_id": m.conversation_id,
+            "title": m.clean_title,
+            "raw_title": m.raw_title,
+            "annotation_title": m.annotation_title,
+            "db_title": m.db_title,
+            "display_title": m.display_title,
+            "is_named": m.is_named,
+            "is_manual_named": m.is_manual_named,
+            "step_count": m.step_count,
+            "last_modified_local": _format_local_dt(m.last_modified_time),
+            "workspaces": m.workspaces,
+            "transcript_kind": m.transcript_kind,
+            "db_sources": m.db_sources,
+        }
+        for m in matched
+    ]
 
-    if args.format == "json":
-        payload = [
-            {
-                "conversation_id": m.conversation_id,
-                "title": m.clean_title,
-                "raw_title": m.raw_title,
-                "annotation_title": m.annotation_title,
-                "db_title": m.db_title,
-                "display_title": m.display_title,
-                "is_named": m.is_named,
-                "is_manual_named": m.is_manual_named,
-                "step_count": m.step_count,
-                "last_modified_local": _format_local_dt(m.last_modified_time),
-                "workspaces": m.workspaces,
-                "transcript_kind": m.transcript_kind,
-                "db_sources": m.db_sources,
-            }
-            for m in matched
-        ]
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
-        return 0
 
+def _print_sessions_table(matched: list[SessionMeta]) -> None:
     rows = []
     for m in matched:
         ws_short = Path(m.workspaces[0]).name if m.workspaces else "-"
@@ -1387,6 +1459,44 @@ def cmd_list(args: argparse.Namespace) -> int:
             ]
         )
     _print_table(["UPDATED", "ID", "STEPS", "SRC", "WORKSPACE", "TITLE"], rows)
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    sessions = load_sessions(Path(args.gemini_dir), source=args.source)
+    ascending = bool(args.ascending)
+    matched = filter_sessions(
+        sessions,
+        prefixes=args.prefix,
+        contains=args.contains,
+        regex=args.regex,
+        ids=args.ids,
+        workspace=args.workspace,
+        project=args.project,
+        directory=args.directory,
+        since=args.since,
+        until=args.until,
+        last=args.last,
+        named_only=args.named_only,
+        manual_only=args.manual_only,
+        with_transcript_only=args.with_transcript_only,
+        case_sensitive=args.case_sensitive,
+        strict_whitespace=args.strict_whitespace,
+        sort_by=args.sort,
+        ascending=ascending,
+    )
+    if args.limit > 0:
+        matched = matched[: args.limit]
+
+    if args.format == "ids":
+        for m in matched:
+            print(m.conversation_id)
+        return 0
+
+    if args.format == "json":
+        print(json.dumps(_session_index_payload(matched), ensure_ascii=False, indent=2))
+        return 0
+
+    _print_sessions_table(matched)
     print(f"\n共命中 {len(matched)} 个会话。", file=sys.stderr)
     return 0
 
@@ -1401,8 +1511,11 @@ def cmd_extract(args: argparse.Namespace) -> int:
         regex=args.regex,
         ids=args.ids,
         workspace=args.workspace,
+        project=args.project,
+        directory=args.directory,
         since=args.since,
         until=args.until,
+        last=args.last,
         named_only=args.named_only,
         manual_only=args.manual_only,
         with_transcript_only=args.with_transcript_only,
@@ -1514,6 +1627,164 @@ def cmd_extract(args: argparse.Namespace) -> int:
     return 0
 
 
+def _backup_raw_session_files(
+    gemini_dir: Path,
+    source: str,
+    matched: list[SessionMeta],
+    raw_root: Path,
+) -> int:
+    roots = SOURCE_ALIASES[source]
+    copied = 0
+    for meta in matched:
+        cid = meta.conversation_id
+        dst = raw_root / cid
+        dst.mkdir(parents=True, exist_ok=True)
+        for src in (meta.transcript_full_path, meta.transcript_compact_path):
+            if src is not None and src.is_file() and not (dst / src.name).exists():
+                shutil.copy2(src, dst / src.name)
+                copied += 1
+        for r in roots:
+            ann = gemini_dir / r / "annotations" / f"{cid}.pbtxt"
+            if ann.is_file() and not (dst / ann.name).exists():
+                shutil.copy2(ann, dst / ann.name)
+                copied += 1
+    return copied
+
+
+def _write_dialogue_dir(parsed: list[dict[str, Any]], out_dir: Path, query_desc: str) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    index_lines = [
+        "# Antigravity 会话提取目录",
+        "",
+        f"- 筛选条件：{query_desc}",
+        "- 导出视图：`dialogue`",
+        "- 导出格式：`md`",
+        f"- 会话数量：{len(parsed)}",
+        "",
+        "| 序号 | 最后修改 | 标题 | 轮次 | 步数 | 文件 |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ]
+    for i, s in enumerate(parsed, 1):
+        date_tag = (
+            s["last_modified_local"][:10].replace("-", "")
+            if s["last_modified_local"] != "-"
+            else "00000000"
+        )
+        slug = _slugify_filename(s["display_title"])
+        fname = f"{i:02d}_{date_tag}_{slug}_{s['conversation_id'][:8]}.md"
+        md = render_session_markdown(s, view="dialogue", heading_offset=0)
+        (out_dir / fname).write_text(md.rstrip() + "\n", encoding="utf-8")
+        st = s["stats"]
+        index_lines.append(
+            f"| {i} | {s['last_modified_local']} | {_escape_table_cell(s['display_title'])} | "
+            f"{st['user_turns']} | {st['steps_parsed']} | [{fname}]({fname}) |"
+        )
+    (out_dir / "index.md").write_text("\n".join(index_lines) + "\n", encoding="utf-8")
+
+
+def cmd_bundle(args: argparse.Namespace) -> int:
+    gemini_dir = Path(args.gemini_dir)
+    sessions = load_sessions(gemini_dir, source=args.source)
+    matched = filter_sessions(
+        sessions,
+        prefixes=args.prefix,
+        contains=args.contains,
+        regex=args.regex,
+        ids=args.ids,
+        workspace=args.workspace,
+        project=args.project,
+        directory=args.directory,
+        since=args.since,
+        until=args.until,
+        last=args.last,
+        named_only=args.named_only,
+        manual_only=args.manual_only,
+        with_transcript_only=args.with_transcript_only,
+        case_sensitive=args.case_sensitive,
+        strict_whitespace=args.strict_whitespace,
+        sort_by=args.sort,
+        ascending=bool(args.ascending),
+    )
+    if args.limit > 0:
+        matched = matched[: args.limit]
+
+    if not matched:
+        print("未找到匹配的会话。", file=sys.stderr)
+        return 1
+
+    include_dialogue = args.preset in ("review", "full")
+    include_full = args.preset == "full"
+    include_raw = args.preset in ("full", "raw")
+
+    if args.dry_run:
+        _print_sessions_table(matched)
+        sections = ["sessions-index.json"]
+        if include_dialogue:
+            sections.append("dialogue/")
+        if include_full:
+            sections.append("full-trace.json")
+        if include_raw:
+            sections.append("raw/")
+        print(
+            f"\n[dry-run] 将打包 {len(matched)} 个会话 | preset={args.preset} | "
+            f"内容={', '.join(sections)} | 输出={args.out or '(未指定 --out)'}",
+            file=sys.stderr,
+        )
+        return 0
+
+    if not args.out:
+        print("错误：执行 bundle 必须指定 --out <目录或 .zip 路径>（或先加 --dry-run 预览）。", file=sys.stderr)
+        return 2
+
+    out_path = Path(args.out).expanduser().resolve()
+    is_zip = out_path.suffix.lower() == ".zip"
+    query_desc = _describe_query(args)
+
+    def populate(target_root: Path) -> None:
+        target_root.mkdir(parents=True, exist_ok=True)
+        (target_root / "sessions-index.json").write_text(
+            json.dumps(_session_index_payload(matched), ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        parsed: list[dict[str, Any]] | None = None
+        if include_dialogue or include_full:
+            parsed = [
+                parse_session(
+                    m,
+                    prefer_compact=args.compact,
+                    allow_fts_fallback=not args.no_fts_fallback,
+                    redact_home=args.redact_home,
+                )
+                for m in matched
+            ]
+        if include_dialogue and parsed is not None:
+            _write_dialogue_dir(parsed, target_root / "dialogue", query_desc)
+        if include_full and parsed is not None:
+            (target_root / "full-trace.json").write_text(
+                json.dumps(parsed, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+        if include_raw:
+            _backup_raw_session_files(gemini_dir, args.source, matched, target_root / "raw")
+
+    if is_zip:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=out_path.parent) as tmp_dir:
+            bundle_root = Path(tmp_dir) / out_path.stem
+            populate(bundle_root)
+            tmp_zip = Path(tmp_dir) / out_path.name
+            with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for p in sorted(bundle_root.rglob("*")):
+                    if p.is_file():
+                        zf.write(p, p.relative_to(bundle_root.parent))
+            os.replace(tmp_zip, out_path)
+        print(f"已打包 {len(matched)} 个会话至压缩包：{out_path}（preset={args.preset}）", file=sys.stderr)
+    else:
+        populate(out_path)
+        print(f"已打包 {len(matched)} 个会话至目录：{out_path}（preset={args.preset}）", file=sys.stderr)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="agy_extract.py",
@@ -1540,7 +1811,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_list = sub.add_parser("list", help="检索并列出匹配的会话")
     _add_filter_args(p_list, default_asc=False)
-    p_list.add_argument("--format", choices=("table", "json"), default="table")
+    p_list.add_argument("--format", choices=("table", "json", "ids"), default="table")
     p_list.set_defaults(func=cmd_list)
 
     p_ext = sub.add_parser("extract", help="提取匹配会话的 Prompt / 对话 / 完整轨迹")
@@ -1572,6 +1843,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_ext.add_argument("--no-fts-fallback", action="store_true", help="禁用无 transcript 时的 FTS 兜底还原")
     p_ext.add_argument("--redact-home", action="store_true", help="将本机家目录前缀替换为 ~")
     p_ext.set_defaults(func=cmd_extract)
+
+    p_bun = sub.add_parser("bundle", help="一键导出并备份会话包（支持输出目录或 .zip）")
+    _add_filter_args(p_bun, default_asc=True)
+    p_bun.add_argument("--out", help="输出目录路径，或以 .zip 结尾直接打包压缩")
+    p_bun.add_argument(
+        "--preset",
+        choices=("review", "full", "raw"),
+        default="full",
+        help="打包预设：review（dialogue）、full（dialogue+full-trace+raw）、raw（仅原始文件）（默认 full）",
+    )
+    p_bun.add_argument("--compact", action="store_true", help="优先读取紧凑版 transcript.jsonl")
+    p_bun.add_argument("--no-fts-fallback", action="store_true", help="禁用无 transcript 时的 FTS 兜底还原")
+    p_bun.add_argument(
+        "--redact-home",
+        action="store_true",
+        help="将本机家目录前缀替换为 ~（仅作用于 dialogue/ 与 full-trace.json，不改写 raw/ 和 sessions-index.json）",
+    )
+    p_bun.add_argument("--dry-run", action="store_true", help="仅预览命中会话与打包内容，不写盘")
+    p_bun.set_defaults(func=cmd_bundle)
 
     return parser
 

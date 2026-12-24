@@ -392,6 +392,176 @@ class TestAgyExtract(unittest.TestCase):
         args_ext_desc = parser.parse_args(["extract", "--desc"])
         self.assertFalse(args_ext_desc.ascending)
 
+    def test_project_dir_and_precise_time_filters(self) -> None:
+        from datetime import datetime, timezone
+
+        sessions = mod.load_sessions(self.gemini, source="all")
+
+        # --project 精确匹配末级目录名
+        by_proj = mod.filter_sessions(sessions, project="repo", ascending=True)
+        self.assertEqual([m.conversation_id[:8] for m in by_proj], ["11111111", "22222222"])
+        self.assertEqual(mod.filter_sessions(sessions, project="rep"), [])
+
+        # --dir 匹配精确目录及父目录
+        by_dir_exact = mod.filter_sessions(sessions, directory="/Users/alice/work/repo", ascending=True)
+        self.assertEqual([m.conversation_id[:8] for m in by_dir_exact], ["11111111", "22222222"])
+        by_dir_parent = mod.filter_sessions(sessions, directory="/Users/alice/work", ascending=True)
+        self.assertEqual([m.conversation_id[:8] for m in by_dir_parent], ["11111111", "22222222"])
+        self.assertEqual(mod.filter_sessions(sessions, directory="/Users/alice/other"), [])
+
+        # --since/--until 支持 ISO-8601，--last 支持相对时间窗口
+        by_iso = mod.filter_sessions(
+            sessions,
+            since="2026-11-20T10:30:00Z",
+            until="2026-11-20T11:30:00Z",
+        )
+        self.assertEqual([m.conversation_id[:8] for m in by_iso], ["22222222"])
+
+        ref_now = datetime(2026, 11, 20, 11, 30, 0, tzinfo=timezone.utc)
+        by_last = mod.filter_sessions(sessions, last="1h", now=ref_now)
+        self.assertEqual([m.conversation_id[:8] for m in by_last], ["22222222"])
+        by_last_2h = mod.filter_sessions(sessions, last="2h", now=ref_now, ascending=True)
+        self.assertEqual([m.conversation_id[:8] for m in by_last_2h], ["11111111", "22222222"])
+
+        # 本地 YYYY-MM-DD HH:MM 边界解析
+        local_tz = datetime.now().astimezone().tzinfo
+        start_local = datetime(2026, 11, 20, 10, 30, tzinfo=timezone.utc).astimezone(local_tz).strftime("%Y-%m-%d %H:%M")
+        end_local = datetime(2026, 11, 20, 11, 30, tzinfo=timezone.utc).astimezone(local_tz).strftime("%Y-%m-%d %H:%M")
+        by_local_min = mod.filter_sessions(sessions, since=start_local, until=end_local)
+        self.assertEqual([m.conversation_id[:8] for m in by_local_min], ["22222222"])
+
+        # 非法/零值 --last 抛出 ValueError
+        with self.assertRaises(ValueError):
+            mod.filter_sessions(sessions, last="0h", now=ref_now)
+        with self.assertRaises(ValueError):
+            mod.filter_sessions(sessions, last="abc", now=ref_now)
+
+    def test_bundle_presets_zip_and_dry_run(self) -> None:
+        import zipfile
+
+        # 1. --dry-run 不写盘
+        dry_out = Path(self.tmp.name) / "should-not-exist"
+        rc = mod.main(
+            [
+                "--gemini-dir",
+                str(self.gemini),
+                "bundle",
+                "--project",
+                "repo",
+                "--dry-run",
+                "--out",
+                str(dry_out),
+            ]
+        )
+        self.assertEqual(rc, 0)
+        self.assertFalse(dry_out.exists())
+
+        # 2. --preset review 只含 dialogue 与 sessions-index.json
+        rev_dir = Path(self.tmp.name) / "bundle-review"
+        rc = mod.main(
+            [
+                "--gemini-dir",
+                str(self.gemini),
+                "bundle",
+                "--id",
+                "11111111",
+                "--preset",
+                "review",
+                "--out",
+                str(rev_dir),
+            ]
+        )
+        self.assertEqual(rc, 0)
+        self.assertTrue((rev_dir / "sessions-index.json").is_file())
+        self.assertTrue((rev_dir / "dialogue" / "index.md").is_file())
+        self.assertFalse((rev_dir / "full-trace.json").exists())
+        self.assertFalse((rev_dir / "raw").exists())
+
+        # 3. --preset raw 只含 sessions-index.json 与 raw/
+        raw_dir = Path(self.tmp.name) / "bundle-raw"
+        rc = mod.main(
+            [
+                "--gemini-dir",
+                str(self.gemini),
+                "bundle",
+                "--id",
+                "11111111",
+                "--preset",
+                "raw",
+                "--out",
+                str(raw_dir),
+            ]
+        )
+        self.assertEqual(rc, 0)
+        self.assertTrue((raw_dir / "sessions-index.json").is_file())
+        self.assertTrue((raw_dir / "raw" / "11111111-aaaa-bbbb-cccc-000000000001" / "transcript_full.jsonl").is_file())
+        self.assertFalse((raw_dir / "dialogue").exists())
+        self.assertFalse((raw_dir / "full-trace.json").exists())
+
+        # 4. --preset full + .zip 打包（按目录 + 时间窗过滤）
+        zip_out = Path(self.tmp.name) / "case-full.zip"
+        rc = mod.main(
+            [
+                "--gemini-dir",
+                str(self.gemini),
+                "bundle",
+                "--dir",
+                "/Users/alice/work/repo",
+                "--since",
+                "2026-11-20T10:30:00Z",
+                "--preset",
+                "full",
+                "--out",
+                str(zip_out),
+            ]
+        )
+        self.assertEqual(rc, 0)
+        self.assertTrue(zip_out.is_file())
+        with zipfile.ZipFile(zip_out, "r") as zf:
+            names = set(zf.namelist())
+        self.assertIn("case-full/sessions-index.json", names)
+        self.assertIn("case-full/dialogue/index.md", names)
+        self.assertIn("case-full/full-trace.json", names)
+        self.assertIn(
+            "case-full/raw/22222222-aaaa-bbbb-cccc-000000000002/transcript.jsonl",
+            names,
+        )
+        self.assertIn(
+            "case-full/raw/22222222-aaaa-bbbb-cccc-000000000002/22222222-aaaa-bbbb-cccc-000000000002.pbtxt",
+            names,
+        )
+        self.assertNotIn(
+            "case-full/raw/11111111-aaaa-bbbb-cccc-000000000001/transcript_full.jsonl",
+            names,
+        )
+
+    def test_list_format_ids(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = mod.main(
+                [
+                    "--gemini-dir",
+                    str(self.gemini),
+                    "list",
+                    "--project",
+                    "repo",
+                    "--asc",
+                    "--format",
+                    "ids",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            buf.getvalue().strip().splitlines(),
+            [
+                "11111111-aaaa-bbbb-cccc-000000000001",
+                "22222222-aaaa-bbbb-cccc-000000000002",
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
