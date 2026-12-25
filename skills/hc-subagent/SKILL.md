@@ -67,6 +67,7 @@ L1 在 `max_rounds` 上限内自主迭代，仅在以下 4 类情况暂停并向
 ```json
 {
   "default_cli": "codex",
+  "no_space": false,
   "template_candidates": {
     "review": ["my-reviewer", "reviewer"],
     "dev": []
@@ -84,6 +85,7 @@ L1 在 `max_rounds` 上限内自主迭代，仅在以下 4 类情况暂停并向
 ```
 
 - `default_cli`（`str`）：仅在未传 `--cli` 且无法从调用方元数据 / `HC_CALLER_CLI` 识别时生效；优先级低于 `HC_DEFAULT_CLI`。
+- `no_space`（`bool`）：默认 `true`（省略 `herdr.space` 标签）；设为 `false` 时自动探测并附加 `herdr.space` 标签（优先级：`--no-space` / `--space` > `$HC_SUBAGENT_NO_SPACE` > `config.no_space`，`--space` 与 `--no-space` 不可同时使用）。
 - `template_candidates`（`dict[str, list[str]]`）：按角色覆写自动匹配的 `hc` 模板名列表；显式传 `[]` 表示该角色不自动匹配模板。
 - `cli_overrides.<cli>.base_args`（`list[str]`）：替换该 CLI 的默认基础参数（`codex` 默认为 `["--no-daemon"]`，其他 CLI 默认为 `[]`）；显式传 `[]` 可清空默认基础参数。
 - `cli_overrides.<cli>.readonly_args`（`list[str]`）：仅在 `review` 等只读角色且未显式传 `--mode` 时生效，替换内置只读参数；显式传 `[]` 可清空内置只读参数。
@@ -139,7 +141,7 @@ python3 ~/.agents/skills/hc-subagent/scripts/hc-subagent.py spawn \
 ## 6. 终端复用、Herdr 可见性与收尾
 
 - **活终端复用**：多轮迭代中，`dev` 与 `review` 默认通过 `hc send` 复用同一活终端；仅当上轮评审触发大幅返工，或需要异构模型做独立二审时，才新开干净的评审终端。
-- **Herdr 可见性与统一标签**：脚本自动探测当前 `herdr.space`（先查 `hc get "$HC_TERMINAL_ID" --json`，兜底 `herdr-app ls`），并统一附加标签：
+- **Herdr 可见性与统一标签**：默认省略 `herdr.space` 标签（`no_space: true`）；如需挂载到当前 `herdr.space`，可通过显式 `--space <id>`、`$HC_SUBAGENT_NO_SPACE=0` 或配置文件 `no_space: false` 启用（启用后先查 `hc get "$HC_TERMINAL_ID" --json`，兜底 `herdr-app ls`）。统一附加标签：
     - `herdr.space=<space_id>`
     - `hc.task=<task-id>`
     - `hc.role=coord|dev|review|fix`

@@ -82,6 +82,7 @@ python3 tools/hc-run-bundle/hc_run_bundle.py pack \
 
 ## 边界说明
 
+- **默认自动收录父终端（L0）**：`bind` / `pack` 指定 `--task` 时，会自动从 `meta.json` 的 `parent_id` 与任务终端的 `hc.parent` 追踪触发 `coord` 的上游父终端（若该终端未带 `hc.role` 标签，默认记为 `role: "parent"`）；如不需要收录，可传 `--no-parent`。
 - **`pi` 显式传 `--no-session` 时无会话文件**：若启动 `pi` 时显式指定了 `--no-session`，本机不会生成 `.jsonl` 会话文件；`pack` 会在 `case.json` 中显式标记 `status: "no_session_flag"`。
 - **活终端已退出**：若前期已执行过 `bind`，可用 `--no-live-bind` 直接依据 `<run_dir>/sessions.json` 完成打包。
 - **自定义目录**：可通过 `--gemini-dir` 覆盖 `~/.gemini`，通过 `--pi-dir`（或 `PI_CODING_AGENT_DIR`）覆盖 `~/.pi/agent`。

@@ -65,7 +65,7 @@ PROJECT_RUNS_DIRNAME = ".hc-runs"
 META_FILENAME = "meta.json"
 LIST_SCOPES = ("all", "project", "tmp")
 DEFAULT_CONFIG_PATH = Path("~/.config/hc-subagent/config.json")
-KNOWN_CONFIG_KEYS = ("default_cli", "template_candidates", "cli_overrides")
+KNOWN_CONFIG_KEYS = ("default_cli", "template_candidates", "cli_overrides", "no_space")
 KNOWN_CLI_OVERRIDE_KEYS = ("base_args", "readonly_args")
 
 
@@ -331,6 +331,23 @@ def get_caller_info(caller_id: Optional[str]) -> Dict[str, Any]:
         return {}
 
 
+def parse_env_bool(var_name: str) -> Optional[bool]:
+    """Parse a boolean environment variable; warn and return None if unrecognized."""
+    raw = os.environ.get(var_name)
+    if raw is None or not raw.strip():
+        return None
+    lowered = raw.strip().lower()
+    if lowered in ("1", "true", "yes", "on"):
+        return True
+    if lowered in ("0", "false", "no", "off"):
+        return False
+    eprint(
+        f"warning: invalid boolean {var_name}='{raw}' "
+        "(expected 1/0/true/false/yes/no/on/off); ignoring"
+    )
+    return None
+
+
 def detect_herdr_space(
     caller_info: Dict[str, Any],
     explicit_space: Optional[str],
@@ -460,6 +477,14 @@ def load_config(explicit_config: Optional[str] = None) -> Dict[str, Any]:
                 "Invalid config field 'default_cli': expected string", exit_code=2
             )
         validated["default_cli"] = raw_cli
+
+    if "no_space" in data:
+        raw_no_space = data["no_space"]
+        if not isinstance(raw_no_space, bool):
+            raise LauncherError(
+                "Invalid config field 'no_space': expected boolean", exit_code=2
+            )
+        validated["no_space"] = raw_no_space
 
     if "template_candidates" in data:
         raw_tc = data["template_candidates"]
@@ -921,6 +946,10 @@ def cmd_init(args: argparse.Namespace) -> int:
 def cmd_spawn(args: argparse.Namespace) -> int:
     if args.task:
         validate_task_id(args.task)
+    if args.space is not None and args.no_space:
+        raise LauncherError(
+            "--space and --no-space cannot be combined", exit_code=2
+        )
 
     name = validate_terminal_name(
         args.name or default_terminal_name(args.role, args.task or "job")
@@ -936,7 +965,20 @@ def cmd_spawn(args: argparse.Namespace) -> int:
     parent_id = args.parent or caller_env_id
     caller_info = get_caller_info(caller_env_id)
 
-    space_id, space_warn = detect_herdr_space(caller_info, args.space, args.no_space)
+    if args.no_space:
+        effective_no_space = True
+    elif args.space:
+        effective_no_space = False
+    else:
+        env_no_space = parse_env_bool("HC_SUBAGENT_NO_SPACE")
+        if env_no_space is not None:
+            effective_no_space = env_no_space
+        else:
+            effective_no_space = bool(config.get("no_space", True))
+
+    space_id, space_warn = detect_herdr_space(
+        caller_info, args.space, effective_no_space
+    )
     if space_warn:
         eprint(f"warning: {space_warn}")
 
@@ -1709,7 +1751,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_spawn.add_argument("--space", help="Explicit herdr.space ID")
     p_spawn.add_argument(
-        "--no-space", action="store_true", help="Omit herdr.space label"
+        "--no-space",
+        action="store_true",
+        help="Omit herdr.space label (default: true; also configurable via $HC_SUBAGENT_NO_SPACE or config.no_space)",
     )
     p_spawn.add_argument(
         "--parent", help="Override parent terminal ID / hc.parent label"

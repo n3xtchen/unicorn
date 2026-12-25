@@ -330,9 +330,21 @@ def merge_session_entries(
     return merged, added, updated
 
 
+def _valid_parent_id(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    val = value.strip()
+    if not val or (val.startswith("<") and val.endswith(">")):
+        return ""
+    return val
+
+
 def discover_task_terminals(
     task_id: str | None,
     explicit_terminals: list[str],
+    *,
+    run_dir: Path | None = None,
+    include_parent: bool = True,
 ) -> list[dict[str, Any]]:
     discovered: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -356,6 +368,30 @@ def discover_task_terminals(
             seen.add(addr)
             discovered.append(info)
 
+    if include_parent and task_id:
+        parent_candidates: list[str] = []
+        if run_dir is not None:
+            meta = load_json_file(run_dir / META_FILENAME)
+            if isinstance(meta, dict):
+                pid = _valid_parent_id(meta.get("parent_id"))
+                if pid:
+                    parent_candidates.append(pid)
+        for info in discovered:
+            labels = info.get("labels") if isinstance(info.get("labels"), dict) else {}
+            pid = _valid_parent_id(labels.get("hc.parent") or info.get("parent"))
+            if pid:
+                parent_candidates.append(pid)
+        for pid in parent_candidates:
+            if pid in seen:
+                continue
+            seen.add(pid)
+            parent_info = query_hc_get(pid)
+            if parent_info is None:
+                continue
+            info = dict(parent_info)
+            info["_default_role"] = "parent"
+            discovered.append(info)
+
     for tid in explicit_terminals:
         if tid in seen:
             continue
@@ -374,11 +410,12 @@ def build_binding_entry(
 ) -> dict[str, Any]:
     labels = info.get("labels") if isinstance(info.get("labels"), dict) else {}
     tid = str(rec.get("terminal_id") or terminal_address(info))
+    default_role = str(info.get("_default_role") or "session")
     return {
         "terminal_id": tid,
         "name": str(info.get("name") or ""),
         "task_id": task_id or str(labels.get("hc.task") or ""),
-        "role": str(labels.get("hc.role") or "session"),
+        "role": str(labels.get("hc.role") or default_role),
         "parent": str(labels.get("hc.parent") or ""),
         "agent": str(rec.get("agent") or ""),
         "session_id": str(rec.get("session_id") or ""),
@@ -398,8 +435,14 @@ def bind_sessions(
     wait_s: float = 0.0,
     socket_path: str | None = None,
     dry_run: bool = False,
+    include_parent: bool = True,
 ) -> dict[str, Any]:
-    targets = discover_task_terminals(task_id, terminals)
+    targets = discover_task_terminals(
+        task_id,
+        terminals,
+        run_dir=run_dir,
+        include_parent=include_parent,
+    )
     now_iso = utc_now_iso()
     new_entries: list[dict[str, Any]] = []
     skipped: list[dict[str, str]] = []
@@ -722,6 +765,7 @@ def cmd_bind(args: argparse.Namespace) -> int:
         wait_s=args.wait,
         socket_path=args.socket,
         dry_run=args.dry_run,
+        include_parent=not args.no_parent,
     )
 
     if args.json:
@@ -794,6 +838,7 @@ def cmd_pack(args: argparse.Namespace) -> int:
             wait_s=args.wait,
             socket_path=args.socket,
             dry_run=args.dry_run,
+            include_parent=not args.no_parent,
         )
         sessions = bind_summary["sessions"]
     else:
@@ -968,6 +1013,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_bind.add_argument("--wait", type=float, default=0.0, help="Seconds to wait per terminal")
     p_bind.add_argument("--socket", help="Override hc socket path")
     p_bind.add_argument(
+        "--no-parent",
+        action="store_true",
+        help="Do not automatically include parent terminal from meta.json or hc.parent",
+    )
+    p_bind.add_argument(
         "--dry-run",
         action="store_true",
         help="Preview bind plan without writing sessions.json (still runs read-only hc/hc-session probes)",
@@ -995,6 +1045,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_pack.add_argument("--redact-home", action="store_true", help="Replace home dir prefix with ~")
     p_pack.add_argument("--with-diff", action="store_true", help="Include git status & diff HEAD")
     p_pack.add_argument("--no-live-bind", action="store_true", help="Skip live hc-session lookup")
+    p_pack.add_argument(
+        "--no-parent",
+        action="store_true",
+        help="Do not automatically include parent terminal from meta.json or hc.parent",
+    )
     p_pack.add_argument("--wait", type=float, default=0.0, help="Seconds to wait per live terminal")
     p_pack.add_argument("--socket", help="Override hc socket path")
     p_pack.add_argument("--gemini-dir", help="Override ~/.gemini root for agy_extract")

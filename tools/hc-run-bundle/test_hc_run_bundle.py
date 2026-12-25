@@ -302,8 +302,10 @@ sys.exit(1)
         r1 = self.run_cli("bind", "--task", "demo-task", "--cwd", str(self.repo_dir), "--json")
         self.assertEqual(r1.returncode, 0, r1.stderr)
         data1 = json.loads(r1.stdout)
-        self.assertEqual(data1["matched_terminals"], 3)
+        # 3 task terminals + auto-discovered parent t00 (skipped since mock_hc_session has no record for t00)
+        self.assertEqual(data1["matched_terminals"], 4)
         self.assertEqual(data1["added"], 3)
+        self.assertEqual([s["terminal_id"] for s in data1["skipped"]], ["t00"])
 
         sessions_file = self.run_dir / "sessions.json"
         self.assertTrue(sessions_file.is_file())
@@ -472,6 +474,174 @@ sys.exit(1)
         )
         self.assertEqual(dry_noprobes.returncode, 0, dry_noprobes.stderr)
         self.assertFalse(json.loads(dry_noprobes.stdout)["live_probe"])
+
+    def test_auto_includes_parent_session_and_supports_no_parent(self) -> None:
+        parent_sid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        write_fake_agy_session(self.gemini_dir, parent_sid, "caller: l0", str(self.repo_dir))
+
+        # meta.json specifies parent_id=t00 (L0 caller without hc.task/hc.role labels)
+        (self.run_dir / "meta.json").write_text(
+            json.dumps(
+                {
+                    "task_id": "demo-task",
+                    "parent_id": "t00",
+                    "workdir": str(self.repo_dir),
+                    "repo_root": str(self.repo_dir),
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # Override mock hc & hc-session so t00 is a live unlabeled parent with an agy session
+        make_executable(
+            self.mock_hc,
+            f"""#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+if args[:2] == ["ls", "--json"]:
+    print(json.dumps([
+        {{
+            "address": "t10a",
+            "name": "coord-demo",
+            "cwd": {json.dumps(str(self.repo_dir))},
+            "labels": {{"hc.task": "demo-task", "hc.role": "coord", "hc.parent": "t00"}},
+        }},
+        {{
+            "address": "t10b",
+            "name": "review-demo",
+            "cwd": {json.dumps(str(self.repo_dir))},
+            "labels": {{"hc.task": "demo-task", "hc.role": "review", "hc.parent": "t10a"}},
+        }},
+    ]))
+elif args[:2] == ["get", "--json"]:
+    tid = args[-1]
+    labels = {{}} if tid == "t00" else {{"hc.role": "single"}}
+    print(json.dumps({{
+        "address": tid,
+        "name": "" if tid == "t00" else f"term-{{tid}}",
+        "cwd": {json.dumps(str(self.repo_dir))},
+        "labels": labels,
+    }}))
+else:
+    sys.exit(1)
+""",
+        )
+        make_executable(
+            self.mock_hc_session,
+            f"""#!/usr/bin/env python3
+import json, sys
+tid = sys.argv[2]
+records = {{
+    "t00": {{
+        "agent": "agy",
+        "session_id": {json.dumps(parent_sid)},
+        "terminal_id": "t00",
+        "pid": 1000,
+        "cwd": {json.dumps(str(self.repo_dir))},
+        "updated_at": "2026-12-24T09:00:05Z",
+    }},
+    "t10a": {{
+        "agent": "agy",
+        "session_id": {json.dumps(self.agy_sid)},
+        "terminal_id": "t10a",
+        "pid": 1001,
+        "cwd": {json.dumps(str(self.repo_dir))},
+        "updated_at": "2026-12-24T09:00:10Z",
+    }},
+    "t10b": {{
+        "agent": "pi",
+        "session_id": {json.dumps(self.pi_sid)},
+        "terminal_id": "t10b",
+        "pid": 1002,
+        "cwd": {json.dumps(str(self.repo_dir))},
+        "updated_at": "2026-12-24T09:00:11Z",
+    }},
+}}
+if tid in records:
+    print(json.dumps(records[tid]))
+    sys.exit(0)
+sys.exit(1)
+""",
+        )
+
+        # 1. --no-parent excludes t00
+        r_no_parent = self.run_cli(
+            "bind", "--task", "demo-task", "--cwd", str(self.repo_dir), "--no-parent", "--dry-run", "--json"
+        )
+        self.assertEqual(r_no_parent.returncode, 0, r_no_parent.stderr)
+        no_parent_data = json.loads(r_no_parent.stdout)
+        self.assertEqual(no_parent_data["matched_terminals"], 2)
+        self.assertNotIn("t00", [s["terminal_id"] for s in no_parent_data["sessions"]])
+
+        # 2. Default pack includes t00 as role=parent and exports its dialogue.md
+        out_dir = self.root / "with-parent"
+        r_pack = self.run_cli(
+            "pack",
+            "--task",
+            "demo-task",
+            "--cwd",
+            str(self.repo_dir),
+            "--preset",
+            "review",
+            "--gemini-dir",
+            str(self.gemini_dir),
+            "--pi-dir",
+            str(self.pi_dir),
+            "--out",
+            str(out_dir),
+            "--json",
+        )
+        self.assertEqual(r_pack.returncode, 0, r_pack.stderr)
+        res = json.loads(r_pack.stdout)
+        self.assertEqual(res["sessions_total"], 3)
+        self.assertEqual(res["sessions_ok"], 3)
+        by_tid = {s["terminal_id"]: s for s in res["sessions"]}
+        self.assertIn("t00", by_tid)
+        self.assertEqual(by_tid["t00"]["role"], "parent")
+        self.assertTrue(by_tid["t00"]["dir"].startswith("sessions/parent__t00__aaaaaaaa"))
+        self.assertTrue((out_dir / by_tid["t00"]["dir"] / "dialogue.md").is_file())
+
+    def test_ignores_placeholder_parent_id(self) -> None:
+        (self.run_dir / "meta.json").write_text(
+            json.dumps({"task_id": "demo-task", "parent_id": "<L0_TERMINAL_ID>"}),
+            encoding="utf-8",
+        )
+        with mock.patch.object(hc_run_bundle, "query_hc_ls", return_value=[]):
+            with mock.patch.object(hc_run_bundle, "query_hc_get", return_value=None) as mock_get:
+                targets = hc_run_bundle.discover_task_terminals(
+                    "demo-task", [], run_dir=self.run_dir, include_parent=True
+                )
+        self.assertEqual(targets, [])
+        mock_get.assert_not_called()
+
+    def test_skips_missing_parent_terminal(self) -> None:
+        (self.run_dir / "meta.json").write_text(
+            json.dumps({"task_id": "demo-task", "parent_id": "t_gone"}),
+            encoding="utf-8",
+        )
+        with mock.patch.object(hc_run_bundle, "query_hc_ls", return_value=[]):
+            with mock.patch.object(hc_run_bundle, "query_hc_get", return_value=None) as mock_get:
+                targets = hc_run_bundle.discover_task_terminals(
+                    "demo-task", [], run_dir=self.run_dir, include_parent=True
+                )
+        self.assertEqual(targets, [])
+        mock_get.assert_called_once_with("t_gone")
+
+    def test_explicit_terminal_with_run_dir_does_not_auto_include_parent(self) -> None:
+        (self.run_dir / "meta.json").write_text(
+            json.dumps({"task_id": "demo-task", "parent_id": "t00"}),
+            encoding="utf-8",
+        )
+        with mock.patch.object(
+            hc_run_bundle,
+            "query_hc_get",
+            side_effect=lambda tid: {"address": tid, "labels": {}},
+        ) as mock_get:
+            targets = hc_run_bundle.discover_task_terminals(
+                None, ["t10b"], run_dir=self.run_dir, include_parent=True
+            )
+        self.assertEqual([t["address"] for t in targets], ["t10b"])
+        mock_get.assert_called_once_with("t10b")
 
 
 class AtomicOutputTests(unittest.TestCase):
