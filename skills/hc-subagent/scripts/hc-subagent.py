@@ -23,6 +23,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -32,10 +33,11 @@ SUPPORTED_ROLES = ("coord", "dev", "review", "fix")
 READ_ONLY_ROLES = ("review",)
 TEMPLATE_CANDIDATES: Dict[str, Tuple[str, ...]] = {
     "review": ("reviewer", "review"),
-    "dev": ("implementer", "dev", "fix"),
-    "fix": ("implementer", "fix", "dev"),
+    "dev": ("dev", "implementer"),
+    "fix": ("fix", "implementer"),
     "coord": ("coordinator", "coord"),
 }
+
 ROLE_CLEANUP_ORDER: Dict[str, int] = {
     "review": 0,
     "dev": 1,
@@ -46,16 +48,36 @@ ROLE_CLEANUP_ORDER: Dict[str, int] = {
 TASK_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$")
 TERMINAL_NAME_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
 
-AGY_EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")
-AGY_MODES = ("accept-edits", "auto", "plan")
-PI_THINKINGS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
-CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
-CLAUDE_MODES = ("acceptEdits", "auto", "bypassPermissions", "manual", "dontAsk", "plan")
+KNOWN_AGY_EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")
+KNOWN_AGY_MODES = ("accept-edits", "auto", "plan")
+KNOWN_PI_THINKINGS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
+KNOWN_CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+KNOWN_CLAUDE_MODES = (
+    "acceptEdits",
+    "auto",
+    "bypassPermissions",
+    "manual",
+    "dontAsk",
+    "plan",
+)
 
 PROJECT_RUNS_DIRNAME = ".hc-runs"
-TMP_RUNS_ROOT = Path("/tmp") / "hc-runs"
 META_FILENAME = "meta.json"
 LIST_SCOPES = ("all", "project", "tmp")
+DEFAULT_CONFIG_PATH = Path("~/.config/hc-subagent/config.json")
+KNOWN_CONFIG_KEYS = ("default_cli", "template_candidates", "cli_overrides")
+KNOWN_CLI_OVERRIDE_KEYS = ("base_args", "readonly_args")
+
+
+def get_tmp_runs_root() -> Path:
+    """Resolve the non-Git temp runs container, honoring HC_SUBAGENT_TMP_ROOT."""
+    override = os.environ.get("HC_SUBAGENT_TMP_ROOT")
+    if override and override.strip():
+        return Path(override.strip()).expanduser().resolve()
+    return Path(tempfile.gettempdir()) / "hc-runs"
+
+
+TMP_RUNS_ROOT = get_tmp_runs_root()
 
 
 class LauncherError(Exception):
@@ -132,7 +154,7 @@ def resolve_task_dir(
       1. --run-dir or $HC_SUBAGENT_RUN_DIR (exact directory)
       2. $HC_SUBAGENT_RUNS_ROOT/<task-id>
       3. <git-main-repo-root>/.hc-runs/<task-id> (shared across worktrees)
-      4. /tmp/hc-runs/<task-id> (non-Git fallback)
+      4. $HC_SUBAGENT_TMP_ROOT/<task-id> or <tempdir>/hc-runs/<task-id> (non-Git fallback)
 
     Returns (run_dir, scope, repo_root).
     """
@@ -146,11 +168,15 @@ def resolve_task_dir(
 
     runs_root_override = os.environ.get("HC_SUBAGENT_RUNS_ROOT")
     if runs_root_override:
-        return Path(runs_root_override).expanduser().resolve() / task_id, "custom", repo_root
+        return (
+            Path(runs_root_override).expanduser().resolve() / task_id,
+            "custom",
+            repo_root,
+        )
 
     if repo_root is not None:
         return repo_root / PROJECT_RUNS_DIRNAME / task_id, "project", repo_root
-    return TMP_RUNS_ROOT / task_id, "tmp", None
+    return get_tmp_runs_root() / task_id, "tmp", None
 
 
 def resolve_existing_task_dir(
@@ -159,15 +185,29 @@ def resolve_existing_task_dir(
     explicit_run_dir: Optional[str] = None,
 ) -> Tuple[Path, str, Optional[Path]]:
     """Resolve an existing task runtime dir, falling back to /tmp/hc-runs and legacy /tmp/hc-*."""
-    run_dir, scope, repo_root = resolve_task_dir(task_id, workdir=workdir, explicit_run_dir=explicit_run_dir)
-    if explicit_run_dir or os.environ.get("HC_SUBAGENT_RUN_DIR") or os.environ.get("HC_SUBAGENT_RUNS_ROOT"):
+    run_dir, scope, repo_root = resolve_task_dir(
+        task_id, workdir=workdir, explicit_run_dir=explicit_run_dir
+    )
+    if (
+        explicit_run_dir
+        or os.environ.get("HC_SUBAGENT_RUN_DIR")
+        or os.environ.get("HC_SUBAGENT_RUNS_ROOT")
+    ):
         return run_dir, scope, repo_root
     if run_dir.is_dir():
         return run_dir, scope, repo_root
 
-    tmp_cand = TMP_RUNS_ROOT / task_id
+    tmp_cand = get_tmp_runs_root() / task_id
     if tmp_cand != run_dir and tmp_cand.is_dir():
         return tmp_cand, "tmp", repo_root
+
+    legacy_runs_cand = Path("/tmp") / "hc-runs" / task_id
+    if (
+        legacy_runs_cand != run_dir
+        and legacy_runs_cand != tmp_cand
+        and legacy_runs_cand.is_dir()
+    ):
+        return legacy_runs_cand, "tmp", repo_root
 
     legacy_cand = Path("/tmp") / f"hc-{task_id}"
     if legacy_cand.is_dir():
@@ -177,16 +217,21 @@ def resolve_existing_task_dir(
 
 
 def assert_safe_rmtree_target(target: Path) -> None:
-    """Prevent accidental deletion of root, home, /tmp, or container directories."""
+    """Prevent accidental deletion of root, home, temp dirs, /tmp, or container directories."""
     resolved = target.resolve()
     forbidden = {
         Path("/").resolve(),
         Path.home().resolve(),
         Path("/tmp").resolve(),
-        TMP_RUNS_ROOT.resolve(),
+        Path("/tmp/hc-runs").resolve(),
+        Path(tempfile.gettempdir()).resolve(),
+        (Path(tempfile.gettempdir()) / "hc-runs").resolve(),
+        get_tmp_runs_root().resolve(),
     }
     if resolved in forbidden or resolved.name == PROJECT_RUNS_DIRNAME:
-        raise LauncherError(f"Refusing to remove protected directory: {resolved}", exit_code=2)
+        raise LauncherError(
+            f"Refusing to remove protected directory: {resolved}", exit_code=2
+        )
 
 
 def read_task_meta(run_dir: Path) -> Dict[str, Any]:
@@ -251,8 +296,12 @@ def run_cmd(cmd: List[str], check: bool = True) -> subprocess.CompletedProcess:
         raise LauncherError(f"Failed to execute {cmd[0]}: {exc}", exit_code=1) from exc
 
     if check and proc.returncode != 0:
-        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
-        raise LauncherError(f"{' '.join(cmd)} failed: {detail}", exit_code=proc.returncode)
+        detail = (
+            proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
+        )
+        raise LauncherError(
+            f"{' '.join(cmd)} failed: {detail}", exit_code=proc.returncode
+        )
     return proc
 
 
@@ -343,15 +392,194 @@ def extract_model_from_argv(argv: Any) -> Optional[str]:
     return None
 
 
-def detect_caller_cli_and_model(caller_info: Dict[str, Any]) -> Tuple[str, Optional[str]]:
-    """Infer calling CLI and model from caller terminal metadata, defaulting to agy."""
-    fg = caller_info.get("foreground") if isinstance(caller_info.get("foreground"), dict) else {}
+def _validate_str_list(value: Any, field_name: str) -> List[str]:
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise LauncherError(
+            f"Invalid config field '{field_name}': expected list of strings",
+            exit_code=2,
+        )
+    return list(value)
+
+
+def load_config(explicit_config: Optional[str] = None) -> Dict[str, Any]:
+    """Load and validate optional zero-dependency JSON configuration.
+
+    Path priority:
+      1. --config <path>
+      2. $HC_SUBAGENT_CONFIG (when non-empty)
+      3. ~/.config/hc-subagent/config.json (silently ignored if missing)
+    """
+    env_config = os.environ.get("HC_SUBAGENT_CONFIG")
+    if explicit_config is not None:
+        if not explicit_config.strip():
+            raise LauncherError("Invalid --config: path must not be empty", exit_code=2)
+        config_path = Path(explicit_config.strip()).expanduser()
+        is_explicit = True
+    elif env_config and env_config.strip():
+        config_path = Path(env_config.strip()).expanduser()
+        is_explicit = True
+    else:
+        config_path = DEFAULT_CONFIG_PATH.expanduser()
+        is_explicit = False
+
+    if not config_path.exists():
+        if is_explicit:
+            raise LauncherError(f"Config file not found: {config_path}", exit_code=2)
+        return {}
+
+    try:
+        raw_text = config_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise LauncherError(
+            f"Failed to read config file {config_path}: {exc}", exit_code=2
+        ) from exc
+
+    try:
+        data = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise LauncherError(
+            f"Invalid JSON in config file {config_path}: {exc}", exit_code=2
+        ) from exc
+
+    if not isinstance(data, dict):
+        raise LauncherError(
+            f"Invalid config file {config_path}: top-level value must be a JSON object",
+            exit_code=2,
+        )
+
+    for key in data:
+        if key not in KNOWN_CONFIG_KEYS:
+            eprint(f"warning: unknown config key '{key}' in {config_path}; ignoring")
+
+    validated: Dict[str, Any] = {}
+
+    if "default_cli" in data:
+        raw_cli = data["default_cli"]
+        if not isinstance(raw_cli, str):
+            raise LauncherError(
+                "Invalid config field 'default_cli': expected string", exit_code=2
+            )
+        validated["default_cli"] = raw_cli
+
+    if "template_candidates" in data:
+        raw_tc = data["template_candidates"]
+        if not isinstance(raw_tc, dict):
+            raise LauncherError(
+                "Invalid config field 'template_candidates': expected object mapping role to list of strings",
+                exit_code=2,
+            )
+        tc: Dict[str, List[str]] = {}
+        for role_key, cand_list in raw_tc.items():
+            if role_key not in SUPPORTED_ROLES:
+                eprint(
+                    f"warning: unknown role '{role_key}' in config template_candidates "
+                    f"(supported: {', '.join(SUPPORTED_ROLES)})"
+                )
+            tc[str(role_key)] = _validate_str_list(
+                cand_list, f"template_candidates.{role_key}"
+            )
+        validated["template_candidates"] = tc
+
+    if "cli_overrides" in data:
+        raw_co = data["cli_overrides"]
+        if not isinstance(raw_co, dict):
+            raise LauncherError(
+                "Invalid config field 'cli_overrides': expected object mapping CLI name to override object",
+                exit_code=2,
+            )
+        co: Dict[str, Dict[str, List[str]]] = {}
+        for cli_key, override_obj in raw_co.items():
+            if not isinstance(override_obj, dict):
+                raise LauncherError(
+                    f"Invalid config field 'cli_overrides.{cli_key}': expected object",
+                    exit_code=2,
+                )
+            if cli_key not in SUPPORTED_CLIS:
+                eprint(
+                    f"warning: unknown CLI '{cli_key}' in config cli_overrides "
+                    f"(supported: {', '.join(SUPPORTED_CLIS)})"
+                )
+            entry: Dict[str, List[str]] = {}
+            for sub_key, sub_val in override_obj.items():
+                if sub_key not in KNOWN_CLI_OVERRIDE_KEYS:
+                    eprint(
+                        f"warning: unknown key 'cli_overrides.{cli_key}.{sub_key}' in config; ignoring"
+                    )
+                    continue
+                entry[sub_key] = _validate_str_list(
+                    sub_val, f"cli_overrides.{cli_key}.{sub_key}"
+                )
+            co[str(cli_key)] = entry
+        validated["cli_overrides"] = co
+
+    return validated
+
+
+def detect_caller_cli_and_model(
+    caller_info: Dict[str, Any],
+    fallback: bool = True,
+    config_default_cli: Optional[str] = None,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Infer calling CLI and model from caller terminal metadata.
+
+    When fallback=True (default), falls back to HC_DEFAULT_CLI > config.default_cli > 'agy'
+    with a stderr warning if the caller CLI cannot be detected.
+    When fallback=False, returns (None, model) without warning or fallback.
+    """
+    fg = (
+        caller_info.get("foreground")
+        if isinstance(caller_info.get("foreground"), dict)
+        else {}
+    )
     fg_argv = fg.get("argv") or caller_info.get("argv")
     cli = normalize_cli_name(fg.get("name"))
     if not cli and isinstance(fg_argv, list) and fg_argv:
         cli = normalize_cli_name(str(fg_argv[0]))
     if not cli:
-        cli = normalize_cli_name(os.environ.get("HC_CALLER_CLI")) or "agy"
+        cli = normalize_cli_name(os.environ.get("HC_CALLER_CLI"))
+    if not cli and fallback:
+        raw_default = os.environ.get("HC_DEFAULT_CLI")
+        if raw_default and raw_default.strip():
+            normalized_default = normalize_cli_name(raw_default.strip())
+            if normalized_default:
+                cli = normalized_default
+                eprint(
+                    f"warning: could not detect caller CLI from terminal metadata or HC_CALLER_CLI; "
+                    f"falling back to HC_DEFAULT_CLI='{cli}'"
+                )
+            else:
+                eprint(
+                    f"warning: invalid HC_DEFAULT_CLI='{raw_default}'; "
+                    f"trying next fallback"
+                )
+        if not cli and config_default_cli and config_default_cli.strip():
+            normalized_cfg = normalize_cli_name(config_default_cli.strip())
+            if normalized_cfg:
+                cli = normalized_cfg
+                eprint(
+                    f"warning: could not detect caller CLI from terminal metadata or HC_CALLER_CLI; "
+                    f"falling back to config.default_cli='{cli}'"
+                )
+            else:
+                eprint(
+                    f"warning: invalid config.default_cli='{config_default_cli}'; "
+                    f"could not detect caller CLI, falling back to default 'agy'"
+                )
+        if not cli:
+            cli = "agy"
+            if not (raw_default and raw_default.strip()) and not (
+                config_default_cli and config_default_cli.strip()
+            ):
+                eprint(
+                    "warning: could not detect caller CLI from terminal metadata or HC_CALLER_CLI; "
+                    "falling back to default 'agy'"
+                )
+            elif (raw_default and raw_default.strip()) and not (
+                config_default_cli and config_default_cli.strip()
+            ):
+                eprint(
+                    "warning: could not detect caller CLI, falling back to default 'agy'"
+                )
     model = extract_model_from_argv(fg_argv)
     return cli, model
 
@@ -379,6 +607,7 @@ def match_template(
     explicit_template: Optional[str],
     no_template: bool,
     has_overrides: bool,
+    template_candidates: Optional[Dict[str, List[str]]] = None,
 ) -> Tuple[Optional[str], Optional[str]]:
     """Select an hc template when eligible. Returns (template_name, warning)."""
     if no_template:
@@ -394,16 +623,29 @@ def match_template(
     if has_overrides:
         return None, None
 
+    candidates: Tuple[str, ...]
+    if template_candidates is not None and role in template_candidates:
+        candidates = tuple(template_candidates[role])
+    else:
+        candidates = TEMPLATE_CANDIDATES.get(role, ())
+    if not candidates:
+        return None, None
+
     names, warn = list_hc_templates()
     if not names:
         return None, warn
-    for candidate in TEMPLATE_CANDIDATES.get(role, ()):
+    for candidate in candidates:
         if candidate in names:
             return candidate, None
-    return None, None
+    return (
+        None,
+        f"No matching hc template for role '{role}' (available: {', '.join(names)})",
+    )
 
 
-def resolve_prompt_text(prompt: Optional[str], prompt_file: Optional[str]) -> Tuple[str, Optional[str]]:
+def resolve_prompt_text(
+    prompt: Optional[str], prompt_file: Optional[str]
+) -> Tuple[str, Optional[str]]:
     """Validate prompt inputs and return (inline_prompt_text, prompt_file_path)."""
     resolved_file: Optional[str] = None
     if prompt_file:
@@ -434,6 +676,8 @@ def build_cli_command(
     prompt_text: str,
     prompt_file: Optional[str],
     no_session: bool = False,
+    cli_override: Optional[Dict[str, List[str]]] = None,
+    extra_args: Optional[List[str]] = None,
 ) -> List[str]:
     """Assemble safe interactive CLI arguments for agy, pi, claude, or codex."""
     if cli not in SUPPORTED_CLIS:
@@ -443,35 +687,58 @@ def build_cli_command(
         )
 
     is_readonly = role in READ_ONLY_ROLES
+    override = cli_override or {}
+    has_readonly_override = "readonly_args" in override
+    readonly_override = override.get("readonly_args", [])
+    extras = list(extra_args or [])
+
+    if "base_args" in override:
+        base_args = list(override["base_args"])
+    elif cli == "codex":
+        base_args = ["--no-daemon"]
+    else:
+        base_args = []
 
     if cli == "agy":
-        cmd = ["agy"]
+        cmd = ["agy", *base_args]
         if model:
             cmd.extend(["--model", model])
         if effort:
-            if effort not in AGY_EFFORTS:
-                raise LauncherError(f"Invalid agy --effort '{effort}': {', '.join(AGY_EFFORTS)}", 2)
+            if effort not in KNOWN_AGY_EFFORTS:
+                eprint(
+                    f"warning: unknown agy --effort '{effort}' "
+                    f"(known: {', '.join(KNOWN_AGY_EFFORTS)}); passing through"
+                )
             cmd.extend(["--effort", effort])
         if mode:
-            if mode not in AGY_MODES:
-                raise LauncherError(f"Invalid agy --mode '{mode}': {', '.join(AGY_MODES)}", 2)
+            if mode not in KNOWN_AGY_MODES:
+                eprint(
+                    f"warning: unknown agy --mode '{mode}' "
+                    f"(known: {', '.join(KNOWN_AGY_MODES)}); passing through"
+                )
             cmd.extend(["--mode", mode])
         elif is_readonly:
-            cmd.extend(["--mode", "plan"])
+            cmd.extend(
+                readonly_override if has_readonly_override else ["--mode", "plan"]
+            )
         if thinking or provider:
             eprint("warning: --thinking/--provider are ignored for agy CLI")
+        cmd.extend(extras)
         cmd.extend(["-i", prompt_text])
         return cmd
 
     if cli == "pi":
-        cmd = ["pi"]
+        cmd = ["pi", *base_args]
         if provider:
             cmd.extend(["--provider", provider])
         if model:
             cmd.extend(["--model", model])
         if thinking:
-            if thinking not in PI_THINKINGS:
-                raise LauncherError(f"Invalid pi --thinking '{thinking}': {', '.join(PI_THINKINGS)}", 2)
+            if thinking not in KNOWN_PI_THINKINGS:
+                eprint(
+                    f"warning: unknown pi --thinking '{thinking}' "
+                    f"(known: {', '.join(KNOWN_PI_THINKINGS)}); passing through"
+                )
             cmd.extend(["--thinking", thinking])
         if effort:
             eprint("warning: --effort is ignored for pi CLI (use --thinking)")
@@ -480,44 +747,67 @@ def build_cli_command(
         if no_session:
             cmd.append("--no-session")
         if is_readonly:
-            cmd.extend(["--exclude-tools", "edit,write"])
+            if has_readonly_override and not mode:
+                cmd.extend(readonly_override)
+            else:
+                cmd.extend(["--exclude-tools", "edit,write"])
+        cmd.extend(extras)
         cmd.append("--")
         if prompt_file:
             cmd.append(f"@{prompt_file}")
-            cmd.append(prompt_text if prompt_text != f"Read and execute all instructions in {prompt_file}" else "Follow the instructions in the attached file.")
+            cmd.append(
+                prompt_text
+                if prompt_text != f"Read and execute all instructions in {prompt_file}"
+                else "Follow the instructions in the attached file."
+            )
         else:
             cmd.append(prompt_text)
         return cmd
 
     if cli == "claude":
-        cmd = ["claude"]
+        cmd = ["claude", *base_args]
         if model:
             cmd.extend(["--model", model])
         if effort:
-            if effort not in CLAUDE_EFFORTS:
-                raise LauncherError(f"Invalid claude --effort '{effort}': {', '.join(CLAUDE_EFFORTS)}", 2)
+            if effort not in KNOWN_CLAUDE_EFFORTS:
+                eprint(
+                    f"warning: unknown claude --effort '{effort}' "
+                    f"(known: {', '.join(KNOWN_CLAUDE_EFFORTS)}); passing through"
+                )
             cmd.extend(["--effort", effort])
         if mode:
-            if mode not in CLAUDE_MODES:
-                raise LauncherError(f"Invalid claude --permission-mode '{mode}': {', '.join(CLAUDE_MODES)}", 2)
+            if mode not in KNOWN_CLAUDE_MODES:
+                eprint(
+                    f"warning: unknown claude --permission-mode '{mode}' "
+                    f"(known: {', '.join(KNOWN_CLAUDE_MODES)}); passing through"
+                )
             cmd.extend(["--permission-mode", mode])
         elif is_readonly:
-            cmd.extend(["--permission-mode", "plan"])
+            cmd.extend(
+                readonly_override
+                if has_readonly_override
+                else ["--permission-mode", "plan"]
+            )
         if thinking or provider:
             eprint("warning: --thinking/--provider are ignored for claude CLI")
+        cmd.extend(extras)
         cmd.append(prompt_text)
         return cmd
 
     # codex
-    cmd = ["codex", "--no-daemon"]
+    cmd = ["codex", *base_args]
     if model:
         cmd.extend(["--model", model])
     if effort:
         cmd.extend(["-c", f"model_reasoning_effort={effort}"])
     if is_readonly:
-        cmd.extend(["--sandbox", "read-only"])
+        if has_readonly_override and not mode:
+            cmd.extend(readonly_override)
+        else:
+            cmd.extend(["--sandbox", "read-only"])
     if thinking or provider or mode:
         eprint("warning: --thinking/--provider/--mode are ignored for codex CLI")
+    cmd.extend(extras)
     cmd.append(prompt_text)
     return cmd
 
@@ -533,8 +823,16 @@ def build_task_md(
     parent_id: str,
     created_at: str,
 ) -> str:
-    scope_lines = "\n".join(f"- {s}" for s in scopes) if scopes else "- <填写允许修改的文件/目录范围及明确排除项>"
-    verify_lines = "\n".join(f"- `{v}`" for v in verifies) if verifies else "- `<填写必须实际跑通的验证命令>`"
+    scope_lines = (
+        "\n".join(f"- {s}" for s in scopes)
+        if scopes
+        else "- <填写允许修改的文件/目录范围及明确排除项>"
+    )
+    verify_lines = (
+        "\n".join(f"- `{v}`" for v in verifies)
+        if verifies
+        else "- `<填写必须实际跑通的验证命令>`"
+    )
     return (
         f"# Task: {task_id}\n\n"
         f"- task_id: `{task_id}`\n"
@@ -554,7 +852,7 @@ def build_task_md(
         f"- 严禁 L2（`dev` / `review`）拉起嵌套子代理。\n"
         f"- 严格串行：`dev` 停稳后才允许唤醒 `review` 共享同一工作区。\n"
         f"- 运行产物统一写入 `{run_dir}/`：`dev-r<N>.md`、`review-r<N>.md`、`final.md`。\n"
-        f"- 完成或阻塞时执行反向汇报：`hc send <parent_id> \"<状态与一句话摘要>; details in <文件路径>\"`。\n"
+        f'- 完成或阻塞时执行反向汇报：`hc send <parent_id> "<状态与一句话摘要>; details in <文件路径>"`。\n'
     )
 
 
@@ -604,7 +902,9 @@ def cmd_init(args: argparse.Namespace) -> int:
         "max_rounds": args.max_rounds,
         "created_at": created_at,
     }
-    meta_file.write_text(json.dumps(meta_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    meta_file.write_text(
+        json.dumps(meta_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
 
     payload = {
         **meta_payload,
@@ -630,6 +930,8 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         raise LauncherError(f"Working directory does not exist: {cwd}", exit_code=2)
 
     prompt_text, prompt_file = resolve_prompt_text(args.prompt, args.prompt_file)
+    config = load_config(args.config)
+    extra_args = list(args.extra_arg or [])
     caller_env_id = os.environ.get("HC_TERMINAL_ID")
     parent_id = args.parent or caller_env_id
     caller_info = get_caller_info(caller_env_id)
@@ -638,31 +940,53 @@ def cmd_spawn(args: argparse.Namespace) -> int:
     if space_warn:
         eprint(f"warning: {space_warn}")
 
-    has_overrides = any([args.cli, args.model, args.effort, args.thinking, args.provider, args.mode])
+    has_overrides = any(
+        [
+            args.cli,
+            args.model,
+            args.effort,
+            args.thinking,
+            args.provider,
+            args.mode,
+            extra_args,
+        ]
+    )
     template_name, tmpl_warn = match_template(
         role=args.role,
         explicit_template=args.template,
         no_template=args.no_template,
         has_overrides=has_overrides,
+        template_candidates=config.get("template_candidates"),
     )
-    if tmpl_warn and not args.dry_run:
+    if tmpl_warn:
         eprint(f"warning: {tmpl_warn}")
 
-    caller_cli, caller_model = detect_caller_cli_and_model(caller_info)
-
     if template_name:
+        if extra_args:
+            eprint("warning: --extra-arg is ignored when --template is specified")
         worker_argv = [template_name, prompt_text]
         resolved_cli = f"template:{template_name}"
         resolved_model = None
     else:
+        caller_cli, caller_model = detect_caller_cli_and_model(
+            caller_info,
+            fallback=not bool(args.cli),
+            config_default_cli=config.get("default_cli"),
+        )
         resolved_cli = args.cli or caller_cli
         if args.model:
             resolved_model = args.model
-        elif not args.no_inherit_model and resolved_cli == caller_cli and caller_model:
+        elif (
+            not args.no_inherit_model
+            and caller_cli
+            and resolved_cli == caller_cli
+            and caller_model
+        ):
             resolved_model = caller_model
         else:
             resolved_model = None
 
+        cli_overrides = config.get("cli_overrides") or {}
         worker_argv = build_cli_command(
             cli=resolved_cli,
             role=args.role,
@@ -674,6 +998,8 @@ def cmd_spawn(args: argparse.Namespace) -> int:
             prompt_text=prompt_text,
             prompt_file=prompt_file,
             no_session=args.no_session,
+            cli_override=cli_overrides.get(resolved_cli),
+            extra_args=extra_args,
         )
 
     hc_cmd: List[str] = ["hc", "run", "--bg", "--json", "--name", name, "--cwd", cwd]
@@ -781,7 +1107,9 @@ def list_task_terminals(task_id: str, include_finished: bool) -> List[Dict[str, 
         addr = t.get("address")
         detail = get_caller_info(str(addr)) if addr else {}
         labels = detail.get("labels") if isinstance(detail.get("labels"), dict) else {}
-        status_obj = detail.get("status") if isinstance(detail.get("status"), dict) else {}
+        status_obj = (
+            detail.get("status") if isinstance(detail.get("status"), dict) else {}
+        )
         enriched.append(
             {
                 "address": addr,
@@ -790,7 +1118,9 @@ def list_task_terminals(task_id: str, include_finished: bool) -> List[Dict[str, 
                 "parent": labels.get("hc.parent") or t.get("parent") or "-",
                 "state": detail.get("state") or t.get("state") or "-",
                 "status": status_obj.get("state") or t.get("status") or "-",
-                "turn": detail.get("turn") if detail.get("turn") is not None else t.get("turn"),
+                "turn": detail.get("turn")
+                if detail.get("turn") is not None
+                else t.get("turn"),
                 "first_message": detail.get("first_message"),
                 "cwd": detail.get("cwd") or t.get("cwd"),
                 "space": labels.get("herdr.space"),
@@ -851,7 +1181,9 @@ def cmd_status(args: argparse.Namespace) -> int:
 
     print(f"Task: {args.task}")
     if run_dir.is_dir():
-        print(f"Runtime dir ({scope}): {run_dir} ({', '.join(artifacts) if artifacts else 'empty'})")
+        print(
+            f"Runtime dir ({scope}): {run_dir} ({', '.join(artifacts) if artifacts else 'empty'})"
+        )
     else:
         print(f"Runtime dir ({scope}): {run_dir} (not created)")
     for warn in artifact_warnings:
@@ -912,7 +1244,9 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
         explicit_run_dir=args.run_dir,
     )
     will_clean_dir = bool(args.clean_dir and run_dir.is_dir())
-    artifact_warnings = check_artifact_warnings(list_task_artifacts(run_dir)) if will_clean_dir else []
+    artifact_warnings = (
+        check_artifact_warnings(list_task_artifacts(run_dir)) if will_clean_dir else []
+    )
     if will_clean_dir:
         assert_safe_rmtree_target(run_dir)
 
@@ -920,7 +1254,11 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
     for t in targets:
         addr = str(t["address"])
         is_live = t.get("state") == "live"
-        cmds = ([[ "hc", "kill", addr ], [ "hc", "rm", addr ]]) if is_live else ([[ "hc", "rm", addr ]])
+        cmds = (
+            ([["hc", "kill", addr], ["hc", "rm", addr]])
+            if is_live
+            else ([["hc", "rm", addr]])
+        )
         actions.append(
             {
                 "address": addr,
@@ -969,7 +1307,10 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
             if act["state"] == "live":
                 run_cmd(["hc", "kill", addr], check=True)
             rm_proc = run_cmd(["hc", "rm", addr], check=False)
-            if rm_proc.returncode not in (0, 3):  # 3 = not_found (may already auto-rm with parent)
+            if rm_proc.returncode not in (
+                0,
+                3,
+            ):  # 3 = not_found (may already auto-rm with parent)
                 detail = rm_proc.stderr.strip() or rm_proc.stdout.strip()
                 errors.append(f"hc rm {addr}: {detail}")
             else:
@@ -998,7 +1339,9 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
             )
         )
     else:
-        print(f"Cleaned terminals for task '{args.task}': {', '.join(cleaned) if cleaned else 'none'}")
+        print(
+            f"Cleaned terminals for task '{args.task}': {', '.join(cleaned) if cleaned else 'none'}"
+        )
         if removed_dir:
             print(f"Removed directory: {removed_dir}")
         for warn in artifact_warnings:
@@ -1011,7 +1354,9 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
     return 1 if errors else 0
 
 
-def list_all_hc_terminals() -> Tuple[Optional[Dict[str, Dict[str, int]]], Optional[str]]:
+def list_all_hc_terminals() -> Tuple[
+    Optional[Dict[str, Dict[str, int]]], Optional[str]
+]:
     """Query `hc ls --all --json` and aggregate live/total terminal counts per hc.task."""
     try:
         data = run_json_cmd(["hc", "ls", "--all", "--json"])
@@ -1030,7 +1375,9 @@ def list_all_hc_terminals() -> Tuple[Optional[Dict[str, Dict[str, int]]], Option
         if labels is None:
             addr = t.get("address")
             detail = get_caller_info(str(addr)) if addr else {}
-            labels = detail.get("labels") if isinstance(detail.get("labels"), dict) else {}
+            labels = (
+                detail.get("labels") if isinstance(detail.get("labels"), dict) else {}
+            )
         task_id = labels.get("hc.task")
         if not task_id:
             continue
@@ -1056,7 +1403,7 @@ def scan_run_entries(
         if scope in ("all", "project") and repo_root is not None:
             roots.append((repo_root / PROJECT_RUNS_DIRNAME, "project"))
         if scope in ("all", "tmp"):
-            roots.append((TMP_RUNS_ROOT, "tmp"))
+            roots.append((get_tmp_runs_root(), "tmp"))
 
     hc_counts, hc_warn = list_all_hc_terminals()
     now = datetime.now(timezone.utc)
@@ -1079,7 +1426,9 @@ def scan_run_entries(
             created_dt = parse_iso_timestamp(meta.get("created_at"))
             if created_dt is None:
                 try:
-                    created_dt = datetime.fromtimestamp(child.stat().st_mtime, tz=timezone.utc)
+                    created_dt = datetime.fromtimestamp(
+                        child.stat().st_mtime, tz=timezone.utc
+                    )
                 except OSError:
                     created_dt = now
             age_days = max(0.0, (now - created_dt).total_seconds() / 86400.0)
@@ -1113,7 +1462,9 @@ def scan_run_entries(
                 }
             )
 
-    entries.sort(key=lambda e: (0 if e["state"] == "active" else 1, e["age_days"], e["task_id"]))
+    entries.sort(
+        key=lambda e: (0 if e["state"] == "active" else 1, e["age_days"], e["task_id"])
+    )
     return entries, hc_counts, hc_warn
 
 
@@ -1124,7 +1475,9 @@ def cmd_list(args: argparse.Namespace) -> int:
         runs_root=args.runs_root,
     )
     if hc_warn and not args.json:
-        eprint(f"warning: could not query hc terminals ({hc_warn}); terminal counts unknown")
+        eprint(
+            f"warning: could not query hc terminals ({hc_warn}); terminal counts unknown"
+        )
 
     if args.json:
         print(
@@ -1150,7 +1503,9 @@ def cmd_list(args: argparse.Namespace) -> int:
             e["task_id"],
             e["scope"],
             e["state"],
-            f"{e['live_terminals']}/{e['total_terminals']}" if e["live_terminals"] is not None else "?/?",
+            f"{e['live_terminals']}/{e['total_terminals']}"
+            if e["live_terminals"] is not None
+            else "?/?",
             str(e["artifact_count"]),
             e["age_human"],
             e["project"],
@@ -1214,11 +1569,17 @@ def cmd_prune(args: argparse.Namespace) -> int:
             if not candidates:
                 print("Nothing to prune.")
             for e in candidates:
-                print(f"[dry-run] remove {e['path']} (task={e['task_id']}, scope={e['scope']}, age={e['age_human']})")
+                print(
+                    f"[dry-run] remove {e['path']} (task={e['task_id']}, scope={e['scope']}, age={e['age_human']})"
+                )
             if skipped_active:
-                print(f"Skipped active tasks ({len(skipped_active)}): {', '.join(e['task_id'] for e in skipped_active)}")
+                print(
+                    f"Skipped active tasks ({len(skipped_active)}): {', '.join(e['task_id'] for e in skipped_active)}"
+                )
             if skipped_recent:
-                print(f"Skipped recent tasks (< {args.older_than}d): {len(skipped_recent)}")
+                print(
+                    f"Skipped recent tasks (< {args.older_than}d): {len(skipped_recent)}"
+                )
         return 0
 
     removed: List[str] = []
@@ -1253,7 +1614,9 @@ def cmd_prune(args: argparse.Namespace) -> int:
         else:
             print("Nothing pruned.")
         if skipped_active:
-            print(f"Skipped active tasks ({len(skipped_active)}): {', '.join(e['task_id'] for e in skipped_active)}")
+            print(
+                f"Skipped active tasks ({len(skipped_active)}): {', '.join(e['task_id'] for e in skipped_active)}"
+            )
         for err in errors:
             eprint(f"warning: {err}")
     return 1 if errors else 0
@@ -1269,83 +1632,200 @@ def build_parser() -> argparse.ArgumentParser:
     # init
     p_init = sub.add_parser(
         "init",
-        help="Initialize <repo>/.hc-runs/<task-id>/ (or /tmp/hc-runs/<task-id>/) with task.md and meta.json",
+        help="Initialize <repo>/.hc-runs/<task-id>/ (or $HC_SUBAGENT_TMP_ROOT / <tempdir>/hc-runs/<task-id>/) with task.md and meta.json",
     )
     p_init.add_argument("--task", required=True, help="Task ID (e.g. auth-fix)")
     p_init.add_argument("--goal", help="Frozen task goal")
-    p_init.add_argument("--scope", action="append", help="Allowed file/dir scope (repeatable)")
-    p_init.add_argument("--verify", action="append", help="Required verification command (repeatable)")
-    p_init.add_argument("--workdir", default=".", help="Workspace directory (default: current dir)")
-    p_init.add_argument("--run-dir", help="Override runtime directory (default: <repo>/.hc-runs/<task-id> or /tmp/hc-runs/<task-id>)")
-    p_init.add_argument("--max-rounds", type=int, default=3, help="Max coord iterations (default: 3)")
-    p_init.add_argument("--parent", help="L0 parent terminal ID (default: $HC_TERMINAL_ID)")
-    p_init.add_argument("--force", action="store_true", help="Overwrite existing task.md")
+    p_init.add_argument(
+        "--scope", action="append", help="Allowed file/dir scope (repeatable)"
+    )
+    p_init.add_argument(
+        "--verify", action="append", help="Required verification command (repeatable)"
+    )
+    p_init.add_argument(
+        "--workdir", default=".", help="Workspace directory (default: current dir)"
+    )
+    p_init.add_argument(
+        "--run-dir",
+        help="Override runtime directory (default: <repo>/.hc-runs/<task-id> or $HC_SUBAGENT_TMP_ROOT / <tempdir>/hc-runs/<task-id>)",
+    )
+    p_init.add_argument(
+        "--max-rounds", type=int, default=3, help="Max coord iterations (default: 3)"
+    )
+    p_init.add_argument(
+        "--parent", help="L0 parent terminal ID (default: $HC_TERMINAL_ID)"
+    )
+    p_init.add_argument(
+        "--force", action="store_true", help="Overwrite existing task.md"
+    )
     p_init.add_argument("--json", action="store_true", help="Output JSON")
     p_init.set_defaults(func=cmd_init)
 
     # spawn
-    p_spawn = sub.add_parser("spawn", help="Launch a coord/dev/review/fix terminal via hc run --bg")
-    p_spawn.add_argument("--role", required=True, choices=SUPPORTED_ROLES, help="Worker role")
+    p_spawn = sub.add_parser(
+        "spawn", help="Launch a coord/dev/review/fix terminal via hc run --bg"
+    )
+    p_spawn.add_argument(
+        "--role", required=True, choices=SUPPORTED_ROLES, help="Worker role"
+    )
     p_spawn.add_argument("--task", help="Task ID for hc.task label and default naming")
     p_spawn.add_argument("--name", help="Terminal name (1-32 chars [a-z0-9_-])")
-    p_spawn.add_argument("--cwd", default=".", help="Working directory (default: current dir)")
+    p_spawn.add_argument(
+        "--cwd", default=".", help="Working directory (default: current dir)"
+    )
     p_spawn.add_argument("--prompt", help="Initial prompt text")
     p_spawn.add_argument("--prompt-file", help="Path to instruction file")
-    p_spawn.add_argument("--cli", choices=SUPPORTED_CLIS, help="Override CLI (default: inherit caller)")
+    p_spawn.add_argument(
+        "--cli", choices=SUPPORTED_CLIS, help="Override CLI (default: inherit caller)"
+    )
     p_spawn.add_argument("--model", help="Override model ID")
     p_spawn.add_argument("--effort", help="Reasoning effort (agy/claude/codex)")
     p_spawn.add_argument("--thinking", help="Thinking level (pi)")
     p_spawn.add_argument("--provider", help="Provider name (pi)")
-    p_spawn.add_argument("--mode", help="Execution mode (agy --mode / claude --permission-mode)")
+    p_spawn.add_argument(
+        "--mode", help="Execution mode (agy --mode / claude --permission-mode)"
+    )
+    p_spawn.add_argument(
+        "--config",
+        help="Path to optional JSON config file (default: $HC_SUBAGENT_CONFIG or ~/.config/hc-subagent/config.json)",
+    )
+    p_spawn.add_argument(
+        "--extra-arg",
+        action="append",
+        default=[],
+        help="Extra argument passed to target CLI before prompt/-- (repeatable; prefer --extra-arg=--flag)",
+    )
     p_spawn.add_argument("--template", help="Explicit hc template name")
-    p_spawn.add_argument("--no-template", action="store_true", help="Disable auto-matching hc templates")
-    p_spawn.add_argument("--no-inherit-model", action="store_true", help="Do not inherit caller --model")
-    p_spawn.add_argument("--no-session", action="store_true", help="Pass --no-session to pi (ephemeral, do not persist session JSONL)")
+    p_spawn.add_argument(
+        "--no-template", action="store_true", help="Disable auto-matching hc templates"
+    )
+    p_spawn.add_argument(
+        "--no-inherit-model", action="store_true", help="Do not inherit caller --model"
+    )
+    p_spawn.add_argument(
+        "--no-session",
+        action="store_true",
+        help="Pass --no-session to pi (ephemeral, do not persist session JSONL)",
+    )
     p_spawn.add_argument("--space", help="Explicit herdr.space ID")
-    p_spawn.add_argument("--no-space", action="store_true", help="Omit herdr.space label")
-    p_spawn.add_argument("--parent", help="Override parent terminal ID / hc.parent label")
-    p_spawn.add_argument("--outlive-parent", action="store_true", help="Pass --outlive-parent to hc run")
-    p_spawn.add_argument("--no-notify", action="store_true", help="Pass --no-notify to hc run")
-    p_spawn.add_argument("--dry-run", action="store_true", help="Print resolved hc command without running")
+    p_spawn.add_argument(
+        "--no-space", action="store_true", help="Omit herdr.space label"
+    )
+    p_spawn.add_argument(
+        "--parent", help="Override parent terminal ID / hc.parent label"
+    )
+    p_spawn.add_argument(
+        "--outlive-parent", action="store_true", help="Pass --outlive-parent to hc run"
+    )
+    p_spawn.add_argument(
+        "--no-notify", action="store_true", help="Pass --no-notify to hc run"
+    )
+    p_spawn.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print resolved hc command without running",
+    )
     p_spawn.add_argument("--json", action="store_true", help="Output JSON")
     p_spawn.set_defaults(func=cmd_spawn)
 
     # status
     p_status = sub.add_parser("status", help="List terminals and artifacts for a task")
     p_status.add_argument("--task", required=True, help="Task ID")
-    p_status.add_argument("--workdir", default=".", help="Workspace directory for resolving .hc-runs/ (default: current dir)")
+    p_status.add_argument(
+        "--workdir",
+        default=".",
+        help="Workspace directory for resolving .hc-runs/ (default: current dir)",
+    )
     p_status.add_argument("--run-dir", help="Explicit runtime directory override")
-    p_status.add_argument("--all", action="store_true", help="Include finished terminals")
+    p_status.add_argument(
+        "--all", action="store_true", help="Include finished terminals"
+    )
     p_status.add_argument("--json", action="store_true", help="Output JSON")
     p_status.set_defaults(func=cmd_status)
 
     # cleanup
     p_clean = sub.add_parser("cleanup", help="Kill/rm terminals for a task")
     p_clean.add_argument("--task", required=True, help="Task ID")
-    p_clean.add_argument("--workdir", default=".", help="Workspace directory for resolving .hc-runs/ (default: current dir)")
+    p_clean.add_argument(
+        "--workdir",
+        default=".",
+        help="Workspace directory for resolving .hc-runs/ (default: current dir)",
+    )
     p_clean.add_argument("--run-dir", help="Explicit runtime directory override")
-    p_clean.add_argument("--role", choices=SUPPORTED_ROLES, help="Only clean terminals of this role")
-    p_clean.add_argument("--clean-dir", action="store_true", help="Also delete the task runtime directory")
-    p_clean.add_argument("--dry-run", action="store_true", help="Preview cleanup actions without executing")
+    p_clean.add_argument(
+        "--role", choices=SUPPORTED_ROLES, help="Only clean terminals of this role"
+    )
+    p_clean.add_argument(
+        "--clean-dir",
+        action="store_true",
+        help="Also delete the task runtime directory",
+    )
+    p_clean.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview cleanup actions without executing",
+    )
     p_clean.add_argument("--json", action="store_true", help="Output JSON")
     p_clean.set_defaults(func=cmd_cleanup)
 
     # list
-    p_list = sub.add_parser("list", help="List managed run directories in <repo>/.hc-runs/ and /tmp/hc-runs/")
-    p_list.add_argument("--workdir", default=".", help="Workspace directory for locating <repo>/.hc-runs/ (default: current dir)")
-    p_list.add_argument("--scope", choices=LIST_SCOPES, default="all", help="Which scopes to scan (default: all)")
-    p_list.add_argument("--runs-root", help="Scan an explicit runs container directory instead of defaults")
+    p_list = sub.add_parser(
+        "list",
+        help="List managed run directories in <repo>/.hc-runs/ and temp hc-runs/ ($HC_SUBAGENT_TMP_ROOT or <tempdir>/hc-runs/)",
+    )
+    p_list.add_argument(
+        "--workdir",
+        default=".",
+        help="Workspace directory for locating <repo>/.hc-runs/ (default: current dir)",
+    )
+    p_list.add_argument(
+        "--scope",
+        choices=LIST_SCOPES,
+        default="all",
+        help="Which scopes to scan (default: all)",
+    )
+    p_list.add_argument(
+        "--runs-root",
+        help="Scan an explicit runs container directory instead of defaults",
+    )
     p_list.add_argument("--json", action="store_true", help="Output JSON")
     p_list.set_defaults(func=cmd_list)
 
     # prune
-    p_prune = sub.add_parser("prune", help="Remove orphan run directories with no live hc terminals")
-    p_prune.add_argument("--workdir", default=".", help="Workspace directory for locating <repo>/.hc-runs/ (default: current dir)")
-    p_prune.add_argument("--scope", choices=LIST_SCOPES, default="all", help="Which scopes to prune (default: all)")
-    p_prune.add_argument("--runs-root", help="Prune an explicit runs container directory instead of defaults")
-    p_prune.add_argument("--older-than", type=float, default=0.0, help="Only prune orphan dirs older than N days (default: 0)")
-    p_prune.add_argument("--force", action="store_true", help="Allow pruning even if `hc ls` is unavailable")
-    p_prune.add_argument("--dry-run", action="store_true", help="Preview directories to remove without deleting")
+    p_prune = sub.add_parser(
+        "prune", help="Remove orphan run directories with no live hc terminals"
+    )
+    p_prune.add_argument(
+        "--workdir",
+        default=".",
+        help="Workspace directory for locating <repo>/.hc-runs/ (default: current dir)",
+    )
+    p_prune.add_argument(
+        "--scope",
+        choices=LIST_SCOPES,
+        default="all",
+        help="Which scopes to prune (default: all)",
+    )
+    p_prune.add_argument(
+        "--runs-root",
+        help="Prune an explicit runs container directory instead of defaults",
+    )
+    p_prune.add_argument(
+        "--older-than",
+        type=float,
+        default=0.0,
+        help="Only prune orphan dirs older than N days (default: 0)",
+    )
+    p_prune.add_argument(
+        "--force",
+        action="store_true",
+        help="Allow pruning even if `hc ls` is unavailable",
+    )
+    p_prune.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview directories to remove without deleting",
+    )
     p_prune.add_argument("--json", action="store_true", help="Output JSON")
     p_prune.set_defaults(func=cmd_prune)
 

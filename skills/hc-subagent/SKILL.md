@@ -50,7 +50,58 @@ L1 在 `max_rounds` 上限内自主迭代，仅在以下 4 类情况暂停并向
 
 ## 4. 默认 CLI、模型策略与安全参数
 
-三个角色（`coord`、`dev`、`review`）默认继承调用方当前 CLI 与模型，同时支持按角色独立覆写 `--cli`（`agy`、`pi`、`claude`、`codex`）、`--model` 以及推理强度（`--effort`、`--thinking`、`--provider`）。
+三个角色（`coord`、`dev`、`review`）默认继承调用方当前 CLI 与模型（若无法从终端元数据或 `HC_CALLER_CLI` 识别，则按 `HC_DEFAULT_CLI` > `config.default_cli` > `agy` 回退，并在 stderr 输出 warning），同时支持按角色独立覆写 `--cli`（`agy`、`pi`、`claude`、`codex`）、`--model`、`--effort`、`--thinking`、`--provider`、`--mode` 与可重复 `--extra-arg`。未知的 `--effort`、`--mode`、`--thinking` 值仅向 stderr 输出 warning 并原样透传给目标 CLI。
+
+### 可选零依赖 JSON 配置文件
+
+`spawn` 支持通过标准库 `json` 加载可选配置文件，路径优先级为：
+
+1. `--config <path>`
+2. `$HC_SUBAGENT_CONFIG`（非空时）
+3. `~/.config/hc-subagent/config.json`（默认路径不存在时静默忽略）
+
+显式指定路径（`--config` 或 `$HC_SUBAGENT_CONFIG`）不存在或无法读取、JSON 解析失败、顶层非对象或字段类型错误时，脚本直接退出（exit code `2`）。未知顶层键、未知 `template_candidates` 角色键、未知 `cli_overrides` CLI 键及未知 `cli_overrides.<cli>` 子键仅向 `stderr` 输出 warning，不阻断执行。
+
+示例配置：
+
+```json
+{
+  "default_cli": "codex",
+  "template_candidates": {
+    "review": ["my-reviewer", "reviewer"],
+    "dev": []
+  },
+  "cli_overrides": {
+    "codex": {
+      "base_args": ["--no-daemon", "--full-auto"],
+      "readonly_args": ["--sandbox", "read-only"]
+    },
+    "pi": {
+      "readonly_args": []
+    }
+  }
+}
+```
+
+- `default_cli`（`str`）：仅在未传 `--cli` 且无法从调用方元数据 / `HC_CALLER_CLI` 识别时生效；优先级低于 `HC_DEFAULT_CLI`。
+- `template_candidates`（`dict[str, list[str]]`）：按角色覆写自动匹配的 `hc` 模板名列表；显式传 `[]` 表示该角色不自动匹配模板。
+- `cli_overrides.<cli>.base_args`（`list[str]`）：替换该 CLI 的默认基础参数（`codex` 默认为 `["--no-daemon"]`，其他 CLI 默认为 `[]`）；显式传 `[]` 可清空默认基础参数。
+- `cli_overrides.<cli>.readonly_args`（`list[str]`）：仅在 `review` 等只读角色且未显式传 `--mode` 时生效，替换内置只读参数；显式传 `[]` 可清空内置只读参数。
+
+### `--extra-arg` 透传
+
+`spawn` 支持可重复传入 `--extra-arg`，用于向目标 CLI 透传额外参数。建议始终使用 `--extra-arg=--flag`（等号形式），避免 `argparse` 将以 `-` / `--` 开头的值误解析为脚本自身选项：
+
+```bash
+python3 ~/.agents/skills/hc-subagent/scripts/hc-subagent.py spawn \
+    --role dev --task auth-fix --cli codex \
+    --extra-arg=--config --extra-arg=foo=bar \
+    --prompt "Fix the bug" --dry-run
+```
+
+- `--extra-arg` 计入参数覆写（不会自动匹配 `hc` 模板）。
+- 参数会插入到各 CLI 的 `prompt` / `agy -i` / `pi --` 之前。
+- 若同时显式传 `--template` 与 `--extra-arg`，会在 `stderr` 输出 warning 提示模板模式下 `--extra-arg` 不生效（不阻断执行）。
 
 启动策略按优先级执行：
 
@@ -59,7 +110,7 @@ L1 在 `max_rounds` 上限内自主迭代，仅在以下 4 类情况暂停并向
     - `agy`：只读角色自动带 `--mode plan`，支持 `--model`、`--effort`，以 `-i` 传入首条指令。
     - `pi`：默认持久化会话（需临时不落盘时显式传 `--no-session`），只读角色自动带 `--exclude-tools edit,write`，支持 `--provider`、`--model`、`--thinking`，通过 `@file` 附加长指令。
     - `claude`：只读角色自动带 `--permission-mode plan`，支持 `--model`、`--effort`，以交互位置参数启动（禁用 `-p`/`--print` 一次性模式）。
-    - `codex`：强制附加 `--no-daemon`（确保命令受 `hc` 管理），只读角色自动带 `--sandbox read-only`，支持 `--model` 与 `--effort`（映射为 `-c model_reasoning_effort=...`）。
+    - `codex`：默认附加 `--no-daemon`（可通过 `cli_overrides.codex.base_args` 覆写，确保命令受 `hc` 管理），只读角色自动带 `--sandbox read-only`，支持 `--model` 与 `--effort`（映射为 `-c model_reasoning_effort=...`）。
 
 ## 5. 双向通信与结构化交接协议
 
@@ -69,7 +120,7 @@ L1 在 `max_rounds` 上限内自主迭代，仅在以下 4 类情况暂停并向
 
 1. **显式覆写**：`--run-dir <path>`（或环境变量 `HC_SUBAGENT_RUN_DIR` / `HC_SUBAGENT_RUNS_ROOT`）。
 2. **项目内共享目录（默认，Git 仓库内）**：`<主仓根目录>/.hc-runs/<task-id>/`（通过 `git rev-parse --git-common-dir` 解析主仓根，**跨所有 worktree 天然共享**，且将 `.hc-runs/` 写入本机全局 `~/.gitignore_global` 避免污染团队 `.gitignore`）。
-3. **统一临时目录（非 Git 目录回退）**：`/tmp/hc-runs/<task-id>/`（统一收口在 `/tmp/hc-runs/` 下，避免散落 `/tmp` 根目录）。
+3. **统一临时目录（非 Git 目录回退）**：优先读取环境变量 `HC_SUBAGENT_TMP_ROOT`，否则使用 `<tempfile.gettempdir()>/hc-runs/<task-id>/`（如 `/tmp/hc-runs/<task-id>/`，同时在解析既有任务时保留对历史 `/tmp/hc-runs/<task-id>` 与 `/tmp/hc-<task-id>` 的回退）。
 
 | 文件 | 写入方 | 核心内容 |
 | --- | --- | --- |
